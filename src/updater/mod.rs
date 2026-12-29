@@ -1,13 +1,12 @@
-//! Automatic GitHub Releases Update Notifier & Self-Updater for Synvra.
+//! Non-Blocking GitHub Releases Update Notifier & Self-Updater for Synvra.
 //!
-//! Checks `https://api.github.com/repos/bsod4ik-1/Synvra/releases/latest`
-//! with a lightweight cached TTL (1 hour, fast timeout) so normal CLI commands
-//! remain instantaneous. When a newer compiler/language release is available,
-//! prints a clean update panel banner alongside command output.
+//! Reads the local cache (`~/.synvra/update_check.cache`, TTL 1h) in <0.1ms so
+//! CLI commands NEVER block on network latency. When the cache is stale, refreshes
+//! asynchronously in the background without delaying CLI exit.
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,7 +60,7 @@ fn extract_tag_name(json: &str) -> Option<String> {
     Some(inner[..end].to_string())
 }
 
-/// Fetches the latest release tag from GitHub (fast 1.2s timeout, never blocks offline).
+/// Fetches the latest release tag synchronously (used only by explicit `synvra self-update`).
 pub fn fetch_latest_tag() -> Option<String> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
     let output = Command::new("curl")
@@ -86,49 +85,63 @@ pub fn fetch_latest_tag() -> Option<String> {
     extract_tag_name(&body)
 }
 
-/// Checks cached/live latest release version and prints an update banner to stderr if outdated.
-/// Uses stderr so machine-readable `--json` stdout is never corrupted.
+/// Truly non-blocking update check: reads cached tag in <0.1ms and prints banner to stderr.
+/// If cache is missing or stale, spawns a detached background curl refresher without waiting.
 pub fn maybe_print_update_banner() {
     if std::env::var("SYNVRA_NO_UPDATE_CHECK").ok().as_deref() == Some("1") {
         return;
     }
-
-    let latest_tag = get_cached_or_fetch_latest();
-    if let Some(tag) = latest_tag {
-        if is_newer(&tag, CURRENT_VERSION) {
-            print_update_panel(&tag);
-        }
-    }
-}
-
-fn get_cached_or_fetch_latest() -> Option<String> {
+    let Some(cache_path) = cache_file_path() else {
+        return;
+    };
     let now = now_secs();
-    if let Some(cache_path) = cache_file_path() {
-        if let Ok(content) = fs::read_to_string(&cache_path) {
-            let mut lines = content.lines();
-            if let (Some(ts_str), Some(tag)) = (lines.next(), lines.next()) {
-                if let Ok(ts) = ts_str.trim().parse::<u64>() {
-                    if now.saturating_sub(ts) < CACHE_TTL_SECS {
-                        return if tag.trim().is_empty() {
-                            None
-                        } else {
-                            Some(tag.trim().to_string())
-                        };
-                    }
+    let mut needs_refresh = true;
+    let mut cached_tag: Option<String> = None;
+
+    if let Ok(content) = fs::read_to_string(&cache_path) {
+        let mut lines = content.lines();
+        if let (Some(ts_str), Some(tag)) = (lines.next(), lines.next()) {
+            if let Ok(ts) = ts_str.trim().parse::<u64>() {
+                if now.saturating_sub(ts) < CACHE_TTL_SECS {
+                    needs_refresh = false;
                 }
             }
+            if !tag.trim().is_empty() {
+                cached_tag = Some(tag.trim().to_string());
+            }
         }
-        let fetched = fetch_latest_tag();
+    }
+
+    if let Some(ref tag) = cached_tag {
+        if is_newer(tag, CURRENT_VERSION) {
+            print_update_panel(tag);
+        }
+    }
+
+    if needs_refresh {
         if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        // Touch timestamp immediately so parallel invocations don't stampede
         let _ = fs::write(
             &cache_path,
-            format!("{}\n{}\n", now, fetched.as_deref().unwrap_or("")),
+            format!("{}\n{}\n", now, cached_tag.as_deref().unwrap_or("")),
         );
-        return fetched;
+        // Spawn detached background shell to refresh cache with zero CLI blocking
+        let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+        let script = format!(
+            "tag=$(curl -fsSL --connect-timeout 1 --max-time 2 -H 'Accept: application/vnd.github+json' -H 'User-Agent: Synvra-CLI' '{}' 2>/dev/null | sed -n 's/.*\"tag_name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1); [ -n \"$tag\" ] && printf '%s\\n%s\\n' '{}' \"$tag\" > '{}'",
+            url,
+            now,
+            cache_path.display()
+        );
+        let _ = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
-    fetch_latest_tag()
 }
 
 pub fn print_update_panel(latest_tag: &str) {

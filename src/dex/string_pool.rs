@@ -91,12 +91,9 @@ impl StringPool {
         if self.is_frozen {
             return;
         }
-        // DEX sort order: strings are compared as UTF-16 code unit sequences
-        self.strings.sort_by(|a, b| {
-            let a_utf16: Vec<u16> = a.encode_utf16().collect();
-            let b_utf16: Vec<u16> = b.encode_utf16().collect();
-            a_utf16.cmp(&b_utf16)
-        });
+        // DEX sort order: strings are compared as UTF-16 code unit sequences (zero-alloc iterator cmp)
+        self.strings
+            .sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         self.lookup.clear();
         for (i, s) in self.strings.iter().enumerate() {
             self.lookup.insert(s.clone(), i as u32);

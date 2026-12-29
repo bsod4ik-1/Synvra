@@ -283,22 +283,9 @@ pub fn lower_native_decl_to_type(decl: &NativeLibDecl) -> crate::ast::TypeDecl {
         deprecated_reason: None,
     });
 
-    // Each declared native function emits a typed static entry point that delegates via SynvraBridge
+    // Each declared native function emits a real `ACC_NATIVE` JNI static method in DEX
+    // (code_off = 0, ZERO fake `return 0` stub!), while Native AOT lowers it to real `dlopen`/`dlsym`.
     for nf in &decl.functions {
-        let default_ret = match nf.return_type {
-            Type::Void => None,
-            Type::Bool => Some(Expr::Literal(Literal::Bool(false))),
-            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 => {
-                Some(Expr::Literal(Literal::Int(0)))
-            }
-            Type::F32 | Type::F64 => Some(Expr::Literal(Literal::Float(0.0))),
-            Type::Str => Some(Expr::Literal(Literal::String(String::new()))),
-            _ => Some(Expr::Literal(Literal::Null)),
-        };
-        let mut body = Vec::new();
-        if let Some(ret) = default_ret {
-            body.push(Stmt::Return(Some(ret)));
-        }
         methods.push(FunctionDef {
             name: nf.name.clone(),
             receiver: None,
@@ -306,7 +293,7 @@ pub fn lower_native_decl_to_type(decl: &NativeLibDecl) -> crate::ast::TypeDecl {
             return_type: nf.return_type.clone(),
             preconditions: vec![],
             postconditions: vec![],
-            body,
+            body: vec![],
             is_async: false,
             is_static: true,
             is_inline: false,
@@ -317,6 +304,12 @@ pub fn lower_native_decl_to_type(decl: &NativeLibDecl) -> crate::ast::TypeDecl {
             deprecated_reason: None,
         });
     }
+
+    // Automatically attempt loading the native library in `<clinit>`
+    let static_init_stmts = vec![Stmt::Expr(Expr::Call {
+        callee: Box::new(Expr::Ident("load".to_string())),
+        args: vec![],
+    })];
 
     TypeDecl {
         kind: TypeDeclKind::Object,
@@ -330,7 +323,7 @@ pub fn lower_native_decl_to_type(decl: &NativeLibDecl) -> crate::ast::TypeDecl {
         invariants: vec![],
         fields: vec![],
         properties: vec![],
-        static_init_stmts: vec![],
+        static_init_stmts,
         constructors: vec![],
         methods,
         hooks: vec![],

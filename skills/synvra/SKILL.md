@@ -89,21 +89,24 @@ Whenever `synvra watch .` is running in the background (or after any `synvra ver
    synvra run <file.syn>                                         # Instant Native AOT compile + execute
    ```
 
-### Complete Real-Time Self-Verification Codes (35+ Passes)
+### Complete Real-Time Self-Verification Codes (45+ Passes)
 | Code | Category | What It Catches Before Compilation |
 | :--- | :--- | :--- |
-| `SYN001` | `syntax` | Lexer / parser errors with source snippet, caret, and fix hint |
-| `SEM001` | `semantic` | Borrow/move-after-use, linear ownership leaks, `await` in `sync fn`, contracts, `@main_thread`/`@worker` races, `@delete`, unused imports |
-| `CALL002`–`CALL004` | `call` | Wrong argument count (`min..=max` with defaults), direct unconditional infinite recursion, `@deprecated` calls |
-| `FLOW001`–`FLOW008` | `control-flow` | Unreachable dead code, non-void missing `return`, constant conditions (`if true`/`x == x`), infinite `while true` without exit, division/modulo by `0`, empty `catch` swallowing errors, unused locals, global shadowing |
-| `SAFE001`–`SAFE004` | `safety` | Definite `null` dereference, negative or static out-of-bounds array index (`arr[-1]`, `[1,2][5]`), empty/inverted ranges (`10..5`), empty `asm:` |
-| `MEM001`–`MEM003` | `memory` | Unclosed `Bitmap`/`Cursor`/`Stream`/`Socket` leaks (suggests `defer x.close()`), static `Context`/`Activity`/`View` Android memory leaks, `Paint`/`Path`/`Rect`/`Matrix` allocation inside `onDraw`/loops |
+| `SYN001` | `syntax` | Invalid UTF-8 or lexer/parser errors with source snippet, caret, and fix hint |
+| `TYPE001`–`TYPE007` | `types` | Incompatible return types (`return "text"` in `-> i32`), undefined variables, incompatible conditional branch types |
+| `SEM001` | `semantic` | Borrow/conditional move-after-use, linear ownership leaks, `await` in `sync fn`, contracts, `@main_thread`/`@worker` races, `@delete`, unused imports |
+| `DEX001` / `AOT001`–`AOT004` | `backend` | DEX register limit overflow (`>= 200` locals), unsupported Native AOT constructs (`--target native`), missing cross-compiler triple, missing `main()` |
+| `CALL002`–`CALL004` | `call` | Wrong argument count (`min..=max` with defaults), direct unconditional infinite recursion (short-circuit aware), `@deprecated` calls |
+| `FLOW001`–`FLOW008` | `control-flow` | Unreachable dead code, non-void missing `return`, constant conditions (`if true`/`x == x`), infinite `while true` without exit, constant-folded division/modulo by `0` (`3 - 3`), empty `catch` swallowing errors, unused locals, global shadowing |
+| `SAFE001`–`SAFE004` | `safety` | Definite `null` dereference, negative or static out-of-bounds array index (`arr[-1]`, `[1,2][5]`, `newIntArray(2)[2]`, branch-scoped), empty/inverted ranges (`10..5`), empty `asm:` |
+| `MEM001`–`MEM007` | `memory` | Unclosed `Bitmap`/`Cursor`/`Stream`/`Socket` leaks, static `Context`/`Activity`/`View` leaks, `Paint`/`Path`/`Rect`/`Matrix` allocation in `onDraw`/loops, double-close (`MEM006`), single-branch close (`MEM007`) |
+| `PERF001`–`PERF004` | `perf` | Deep nested loops (`>= 3`), string concatenation inside loops, blocking file I/O on `@main_thread` |
 | `SEC001`–`SEC003` | `security` | Hardcoded API keys/tokens in plaintext (suggests `comptime encrypt(...)`), blocking I/O or `Thread.sleep` on `@main_thread` (Android ANR), duplicate functions/types/globals |
-| `PATH001`–`PATH002` | `path` | Missing `stub "..."` or `comptime embed("...")` / `embedBytes("...")` files on disk |
+| `PATH001`–`PATH002` | `path` | Missing CLI `-s` stub, `stub "..."`, or `comptime embed("...")` / `embedBytes("...")` files on disk |
 | `IMP001`–`IMP002` | `import` | Missing sibling `.Module` file or unknown JVM/Android class in loaded stubs |
 | `HOOK001` | `hook` | `@hook`/`@before`/`@after` target method missing in loaded SDK/stubs |
 | `FFI001`–`FFI005` | `native` | Non-FFI-safe types, missing `.so` library, or declared symbol NOT exported in actual `.so` ELF `.dynsym` |
-| `UI001`–`UI031` | `ui:<Name>` | Duplicate names/IDs, unknown widgets/props with typo hints, invalid hex colors, invisible `bg == color`, missing `on_click`/`route`, undefined handlers, broken `route` targets, tiny touch targets (`<36px`), slider bounds, deep nesting (`>10`), sibling bounding-box overlaps, misaligned row heights, clipped button labels, overflow |
+| `UI001`–`UI036` | `ui:<Name>` | Duplicate names/IDs, unknown widgets/props with typo hints, invalid hex colors, real WCAG 2.1 low contrast (`UI032`), missing `on_click`/`route`, undefined handlers, broken `route` targets, unreachable secondary screens (`UI036`), tiny touch targets (`<36px`), slider bounds/step (`UI051`), deep nesting (`>10`), sibling bounding-box overlaps, misaligned row heights, clipped ASCII/Cyrillic labels, recursive nested overflow |
 
 ---
 
@@ -259,12 +262,18 @@ sync fn onActivityCreate(param: MethodHookParam):
 ## 5. CLI Cheat Sheet
 
 ```bash
-synvra verify <files|dir> [--json] [-s app.sstub]       # Instant zero-compile full check
-synvra preview <files> [--format ascii|json]            # 100% accurate UI layout preview
-synvra watch [dir] [-s app.sstub]                       # Live background self-verifier
-synvra build <files> -o classes.dex [--incremental]     # Direct AST-to-DEX v039 compile
+synvra verify <files|dir> [--json] [--strict] [--no-preview] [--profile] [--target dex|native] [-s app.sstub]
+synvra explain <CODE>                                   # Detailed manual for any diagnostic code (e.g. SAFE002)
+synvra doctor                                           # Check local compilers, cross-compilers, JVM, and SDK
+synvra preview <files> [--format ascii|json|svg|png] [-o out]   # 100% accurate multi-panel Cyrillic-ready UI preview
+synvra ui-test <files> -a all [--devices default|all] [--json]  # Interactive UI simulator with real handler execution
+synvra fix <files> [--write] [--json]                   # Token-safe UI auto-fixer (never touches strings/comments)
+synvra watch [dir] [-s app.sstub] [--no-preview]        # Live background self-verifier
+synvra build <files> -o classes.dex [--incremental]     # Direct AST-to-DEX v039 compile (content-addressed cache)
 synvra build <files> --target bundle -o out.synpkg      # Bundle DEX + native libs/*.so
-synvra test <files> [--filter name]                     # Run inline `test "name":` blocks
+synvra build <files> --target native [--triple T] -o bin # Standalone C11 -O3 Native AOT executable (with real dlopen FFI)
+synvra run <files>                                      # Compile via Native AOT and execute immediately
+synvra test <files> [--filter name]                     # Execute `test "name":` blocks natively + verify DEX
 synvra native inspect <lib.so> [--filter sym]           # Inspect ELF .so exported symbols
 synvra native build <src.c|cpp|rs> -o libs/arm64-v8a    # Compile native .so library
 synvra stubs <app.apk> -f pkg/ -o app.sstub             # Extract APK/JAR/DEX stub index

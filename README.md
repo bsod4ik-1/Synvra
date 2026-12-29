@@ -24,25 +24,38 @@ cargo build --release
 ### Common Commands
 
 ```bash
-# Instant self-verification (no compilation, JSON output for AI agents)
-synvra verify examples/ui_panel.syn --json
+# Instant self-verification (no compilation, JSON output + pass profiling, skip PNG with --no-preview)
+synvra verify examples/ui_panel.syn --json --profile
+synvra verify examples/ui_panel.syn --target native --no-preview
 
-# 100% accurate pre-compilation UI wireframe preview
+# Explain any diagnostic code or inspect local environment/toolchains
+synvra explain SAFE002
+synvra doctor
+
+# 100% accurate pre-compilation UI wireframe, SVG, or compressed Cyrillic-ready PNG screenshot
 synvra preview examples/ui_panel.syn --format ascii
+synvra preview examples/ui_panel.syn --format png -o preview.png
 
-# Continuous background self-verification (.synvra/diagnostics.json & .synvra/preview.txt)
+# Interactive pre-compilation UI simulation with real AST handler execution across phone/tablet/landscape
+synvra ui-test examples/ui_panel.syn -a all --devices all --json
+
+# Token-safe UI auto-fixer (never modifies strings or comments; supports --json edit list)
+synvra fix examples/ui_panel.syn --write --json
+
+# Continuous background self-verification (.synvra/diagnostics.json, preview.txt, preview.png, status.txt)
 synvra watch .
 
-# Instant incremental build to DEX v039
+# Execute `test "name":` unit tests (real Native AOT execution + DEX verification)
+synvra test tests.syn
+
+# Instant incremental build to DEX v039, .synpkg bundle, or Native AOT (-O3) executable
 synvra build examples/ui_panel.syn --incremental -o classes.dex
-
-# Bundle DEX + native libs/*.so into a deployable .synpkg archive
 synvra build examples/native_ffi.syn --target bundle -o plugin.synpkg
+synvra build app.syn --target native -o app_bin
+synvra run app.syn
 
-# Inspect exported symbols of any .so library (C/C++/Rust/Python/Rattle)
+# Inspect exported symbols or compile a C/C++/Rust native .so library
 synvra native inspect libs/arm64-v8a/libfastmath.so
-
-# Build a C/C++/Rust native library directly into libs/arm64-v8a/
 synvra native build native/fastmath.c -o libs/arm64-v8a
 
 # Update compiler to latest GitHub Release

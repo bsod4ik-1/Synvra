@@ -1,13 +1,13 @@
 //! Declarative UI / Panel / Menu Layout Engine, Deep Static Verifier,
 //! 100% Deterministic Pre-Compilation Preview Renderer (ASCII/JSON/SVG/PNG),
-//! Interactive Simulator, and Auto-Fixer for Synvra.
+//! Interactive Simulator, and Token-Safe Auto-Fixer for Synvra (v1.2.0).
 
 pub mod render;
 pub mod sim;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expr, Literal, Module, UiDecl, UiNode, UiProp};
+use crate::ast::{Expr, Literal, Module, UiDecl, UiNode, UiProp, UnaryOp};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiSeverity {
@@ -24,6 +24,7 @@ pub struct UiDiagnostic {
     pub col: usize,
     pub message: String,
     pub hint: Option<String>,
+    pub widget_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +40,8 @@ pub struct PreviewNode {
     pub widget: String,
     pub id: Option<String>,
     pub text: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
     pub props: Vec<(String, String)>,
     pub rect: ComputedRect,
     pub children: Vec<PreviewNode>,
@@ -54,7 +57,9 @@ pub struct PreviewTree {
     pub children: Vec<PreviewNode>,
 }
 
-const KNOWN_WIDGETS: &[&str] = &[
+pub const TOP_BAR_HEIGHT: i32 = 36;
+
+pub(crate) const KNOWN_WIDGETS: &[&str] = &[
     "panel", "menu", "screen", "dialog", "component",
     "toolbar", "nav", "tabs", "tab",
     "row", "column", "grid", "card", "section", "scroll",
@@ -104,16 +109,7 @@ pub(crate) const KNOWN_UI_PROPS: &[&str] = &[
     "tag", "tooltip", "description", "badge",
 ];
 
-pub(crate) fn closest_prop(name: &str) -> Option<&'static str> {
-    let lower = name.to_ascii_lowercase();
-    KNOWN_UI_PROPS
-        .iter()
-        .copied()
-        .min_by_key(|cand| edit_distance(&lower, cand))
-        .filter(|cand| edit_distance(&lower, cand) <= 3)
-}
-
-fn expr_to_display(expr: &Expr) -> String {
+pub(crate) fn expr_to_display(expr: &Expr) -> String {
     match expr {
         Expr::Literal(Literal::String(s)) => s.clone(),
         Expr::Literal(Literal::Int(v)) => v.to_string(),
@@ -122,38 +118,40 @@ fn expr_to_display(expr: &Expr) -> String {
         Expr::Literal(Literal::Null) => "null".to_string(),
         Expr::Ident(s) => s.clone(),
         Expr::MemberAccess { object, member } => format!("{}.{}", expr_to_display(object), member),
-        Expr::Unary { op, expr } => format!("{:?}{}", op, expr_to_display(expr)),
+        Expr::Unary { op: UnaryOp::Neg, expr } => format!("-{}", expr_to_display(expr)),
+        Expr::Unary { op: UnaryOp::Not, expr } => format!("!{}", expr_to_display(expr)),
         _ => "<expr>".to_string(),
     }
 }
 
-fn expr_as_i32(expr: &Expr) -> Option<i32> {
+pub(crate) fn expr_as_i32(expr: &Expr) -> Option<i32> {
     match expr {
         Expr::Literal(Literal::Int(v)) => Some(*v as i32),
         Expr::Literal(Literal::Float(v)) => Some(*v as i32),
-        Expr::Unary {
-            op: crate::ast::UnaryOp::Neg,
-            expr,
-        } => expr_as_i32(expr).map(|v| -v),
+        Expr::Unary { op: UnaryOp::Neg, expr } => expr_as_i32(expr).map(|v| -v),
         _ => None,
     }
 }
 
-fn expr_as_f64(expr: &Expr) -> Option<f64> {
+pub(crate) fn expr_as_f64(expr: &Expr) -> Option<f64> {
     match expr {
         Expr::Literal(Literal::Int(v)) => Some(*v as f64),
         Expr::Literal(Literal::Float(v)) => Some(*v),
-        Expr::Unary {
-            op: crate::ast::UnaryOp::Neg,
-            expr,
-        } => expr_as_f64(expr).map(|v| -v),
+        Expr::Unary { op: UnaryOp::Neg, expr } => expr_as_f64(expr).map(|v| -v),
         _ => None,
     }
 }
 
-fn expr_as_str(expr: &Expr) -> Option<String> {
+pub(crate) fn expr_as_str(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Literal(Literal::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn expr_as_bool(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Literal(Literal::Bool(b)) => Some(*b),
         _ => None,
     }
 }
@@ -174,37 +172,75 @@ fn is_valid_hex_color(s: &str) -> bool {
     }
 }
 
+/// Computes WCAG 2.1 contrast ratio between two colors (returns None if transparent).
+fn wcag_contrast_ratio(c1: &str, c2: &str) -> Option<f64> {
+    if c1.eq_ignore_ascii_case("transparent") || c2.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    let (r1, g1, b1, a1) = render::parse_color_rgba(c1, (18, 19, 22, 255));
+    let (r2, g2, b2, a2) = render::parse_color_rgba(c2, (255, 255, 255, 255));
+    if a1 == 0 || a2 == 0 {
+        return None;
+    }
+    let lum = |r: u8, g: u8, b: u8| -> f64 {
+        let ch = |v: u8| -> f64 {
+            let s = (v as f64) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    };
+    let l1 = lum(r1, g1, b1);
+    let l2 = lum(r2, g2, b2);
+    let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+/// O(min(m, n)) two-row Levenshtein edit distance.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len() < b.len() {
+        return edit_distance_slices(&b, &a);
+    }
+    edit_distance_slices(&a, &b)
+}
+
+fn edit_distance_slices(long: &[char], short: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=short.len()).collect();
+    let mut curr = vec![0usize; short.len() + 1];
+    for (i, &ca) in long.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in short.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[short.len()]
+}
+
 pub(crate) fn closest_widget(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     KNOWN_WIDGETS
         .iter()
         .copied()
         .min_by_key(|cand| edit_distance(&lower, cand))
+        .filter(|cand| edit_distance(&lower, cand) <= 2)
+}
+
+pub(crate) fn closest_prop(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    KNOWN_UI_PROPS
+        .iter()
+        .copied()
+        .min_by_key(|cand| edit_distance(&lower, cand))
         .filter(|cand| edit_distance(&lower, cand) <= 3)
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for i in 0..=a.len() {
-        dp[i][0] = i;
-    }
-    for j in 0..=b.len() {
-        dp[0][j] = j;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            dp[i][j] = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-        }
-    }
-    dp[a.len()][b.len()]
-}
-
-/// Collects all callable function names across all modules in the compilation unit.
 pub fn collect_known_functions(modules: &[Module]) -> HashSet<String> {
     let mut fns = HashSet::new();
     for m in modules {
@@ -229,7 +265,6 @@ pub fn collect_known_functions(modules: &[Module]) -> HashSet<String> {
     fns
 }
 
-/// Collects all declared UI screen/panel/menu/dialog/component names across modules.
 pub fn collect_known_ui_targets(modules: &[Module]) -> HashSet<String> {
     let mut names = HashSet::new();
     for m in modules {
@@ -240,7 +275,6 @@ pub fn collect_known_ui_targets(modules: &[Module]) -> HashSet<String> {
     names
 }
 
-/// Deep static verification of all `panel`, `menu`, `screen`, `dialog`, `component` declarations.
 #[allow(dead_code)]
 pub fn verify_module_ui(module: &Module, known_functions: &HashSet<String>) -> Vec<UiDiagnostic> {
     let local_ui: HashSet<String> = module.ui_decls.iter().map(|u| u.name.clone()).collect();
@@ -254,6 +288,7 @@ pub fn verify_module_ui_with_targets(
 ) -> Vec<UiDiagnostic> {
     let mut diags = Vec::new();
     let mut seen_decl_names = HashSet::new();
+    let mut referenced_routes: HashSet<String> = HashSet::new();
 
     for decl in &module.ui_decls {
         if !seen_decl_names.insert(decl.name.clone()) {
@@ -265,6 +300,7 @@ pub fn verify_module_ui_with_targets(
                 col: decl.col,
                 message: format!("Duplicate UI declaration '{}'", decl.name),
                 hint: Some("Rename one of the UI declarations so every panel/menu/screen has a unique name.".to_string()),
+                widget_id: None,
             });
         }
 
@@ -277,35 +313,88 @@ pub fn verify_module_ui_with_targets(
                 col: decl.col,
                 message: format!("{} '{}' has no child widgets", decl.kind.as_str(), decl.name),
                 hint: Some("Add at least one widget (e.g. header, text, button, section) inside the block.".to_string()),
+                widget_id: None,
             });
         }
 
-        validate_props(&decl.name, &decl.props, known_functions, known_ui_targets, &mut diags);
+        let parent_bg = get_prop(&decl.props, "bg")
+            .or_else(|| get_prop(&decl.props, "background"))
+            .and_then(|p| expr_as_str(&p.value))
+            .unwrap_or_else(|| "#121316".to_string());
+
+        validate_props(
+            &decl.name,
+            None,
+            &decl.props,
+            &parent_bg,
+            known_functions,
+            known_ui_targets,
+            &mut referenced_routes,
+            &mut diags,
+        );
 
         let mut seen_ids: HashMap<String, usize> = HashMap::new();
         for child in &decl.children {
-            verify_node(&decl.name, child, 1, known_functions, known_ui_targets, &mut seen_ids, &mut diags);
+            verify_node(
+                &decl.name,
+                child,
+                1,
+                &parent_bg,
+                known_functions,
+                known_ui_targets,
+                &mut referenced_routes,
+                &mut seen_ids,
+                &mut diags,
+            );
         }
 
-        // Compute deterministic layout and check for overflow + geometry collisions/misalignment/clipping
         let tree = compute_layout(decl);
-        check_layout_overflow(&decl.name, &tree.rect, &tree.children, decl.line, &mut diags);
+        check_layout_overflow_recursive(&decl.name, &tree.rect, &tree.children, false, decl.line, &mut diags);
         sim::check_geometry_issues(&decl.name, &tree.children, decl.line, &mut diags);
+    }
+
+    // UI036: Unreachable secondary screens/dialogs (if multiple UI decls exist and a non-first screen is never targeted by `route`)
+    if module.ui_decls.len() > 1 {
+        for decl in module.ui_decls.iter().skip(1) {
+            if matches!(decl.kind, crate::ast::UiKind::Screen | crate::ast::UiKind::Dialog)
+                && !referenced_routes.contains(&decl.name)
+            {
+                diags.push(UiDiagnostic {
+                    severity: UiSeverity::Warning,
+                    code: "UI036".to_string(),
+                    ui_name: decl.name.clone(),
+                    line: decl.line,
+                    col: decl.col,
+                    message: format!(
+                        "{} '{}' is never referenced by any `route:` navigation button",
+                        decl.kind.as_str(),
+                        decl.name
+                    ),
+                    hint: Some(format!("Add `route: \"{}\"` on a navigation button or remove the unused screen.", decl.name)),
+                    widget_id: None,
+                });
+            }
+        }
     }
 
     diags
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_props(
     ui_name: &str,
+    widget_id: Option<&str>,
     props: &[UiProp],
+    inherited_bg: &str,
     known_functions: &HashSet<String>,
     known_ui_targets: &HashSet<String>,
+    referenced_routes: &mut HashSet<String>,
     diags: &mut Vec<UiDiagnostic>,
 ) {
     let mut seen_keys = HashSet::new();
     let mut bg_color: Option<(String, usize, usize)> = None;
     let mut fg_color: Option<(String, usize, usize)> = None;
+    let wid = widget_id.map(|s| s.to_string());
 
     for p in props {
         if !seen_keys.insert(p.key.as_str()) {
@@ -317,10 +406,10 @@ fn validate_props(
                 col: p.col,
                 message: format!("Duplicate property '{}' on widget", p.key),
                 hint: Some(format!("Remove the duplicate '{}' property.", p.key)),
+                widget_id: wid.clone(),
             });
         }
 
-        // UI022: Unknown property name (catches typos like `onClick`, `lable`, `witdh`)
         if !KNOWN_UI_PROPS.contains(&p.key.as_str()) {
             let hint = closest_prop(&p.key)
                 .map(|s| format!("Did you mean '{}'?", s))
@@ -333,22 +422,29 @@ fn validate_props(
                 col: p.col,
                 message: format!("Unknown UI property '{}'", p.key),
                 hint: Some(hint),
+                widget_id: wid.clone(),
             });
         }
 
-        // UI023: Verify `route: "TargetScreen"` references an existing panel/menu/screen/dialog
         if p.key == "route" {
             if let Some(target) = expr_as_str(&p.value) {
-                if !target.trim().is_empty() && !known_ui_targets.is_empty() && !known_ui_targets.contains(&target) {
-                    diags.push(UiDiagnostic {
-                        severity: UiSeverity::Error,
-                        code: "UI023".to_string(),
-                        ui_name: ui_name.to_string(),
-                        line: p.line,
-                        col: p.col,
-                        message: format!("Navigation route '{}' does not match any declared panel/menu/screen/dialog", target),
-                        hint: Some(format!("Declare `screen {}(...):` or fix the route name.", target)),
-                    });
+                if !target.trim().is_empty() {
+                    referenced_routes.insert(target.clone());
+                    if !known_ui_targets.is_empty() && !known_ui_targets.contains(&target) {
+                        diags.push(UiDiagnostic {
+                            severity: UiSeverity::Error,
+                            code: "UI023".to_string(),
+                            ui_name: ui_name.to_string(),
+                            line: p.line,
+                            col: p.col,
+                            message: format!(
+                                "Navigation route '{}' does not match any declared panel/menu/screen/dialog",
+                                target
+                            ),
+                            hint: Some(format!("Declare `screen {}(...):` or fix the route name.", target)),
+                            widget_id: wid.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -364,13 +460,13 @@ fn validate_props(
                         col: p.col,
                         message: format!("Invalid color value '{}' for property '{}'", c, p.key),
                         hint: Some("Use #RGB, #RRGGBB, #AARRGGBB, or a semantic token (primary, surface, danger, transparent).".to_string()),
+                        widget_id: wid.clone(),
                     });
                 } else {
-                    let norm = c.to_ascii_lowercase();
                     if matches!(p.key.as_str(), "bg" | "background") {
-                        bg_color = Some((norm, p.line, p.col));
+                        bg_color = Some((c, p.line, p.col));
                     } else if matches!(p.key.as_str(), "color" | "fg" | "text_color") {
-                        fg_color = Some((norm, p.line, p.col));
+                        fg_color = Some((c, p.line, p.col));
                     }
                 }
             }
@@ -387,6 +483,7 @@ fn validate_props(
                         col: p.col,
                         message: format!("Negative dimension {} for property '{}'", v, p.key),
                         hint: Some(format!("Set '{}' to a non-negative integer >= 0.", p.key)),
+                        widget_id: wid.clone(),
                     });
                 }
             }
@@ -410,6 +507,7 @@ fn validate_props(
                                 "Define `sync fn {}(): ...` in this module or import it.",
                                 fn_name
                             )),
+                            widget_id: wid.clone(),
                         });
                     }
                 }
@@ -427,6 +525,7 @@ fn validate_props(
                                 full, p.key
                             ),
                             hint: Some("Verify that the target object/method is imported and spelled correctly.".to_string()),
+                            widget_id: wid.clone(),
                         });
                     }
                 }
@@ -440,6 +539,7 @@ fn validate_props(
                             col: p.col,
                             message: "Empty action string on widget".to_string(),
                             hint: Some("Provide a non-empty action identifier or handler function.".to_string()),
+                            widget_id: wid.clone(),
                         });
                     }
                 }
@@ -448,32 +548,60 @@ fn validate_props(
         }
     }
 
-    // UI026: Invisible text check when bg and foreground/text_color are identical
-    if let (Some((bg, _, _)), Some((fg, fl, fc))) = (bg_color, fg_color) {
-        if bg == fg && bg != "transparent" {
-            diags.push(UiDiagnostic {
-                severity: UiSeverity::Warning,
-                code: "UI026".to_string(),
-                ui_name: ui_name.to_string(),
-                line: fl,
-                col: fc,
-                message: format!("Background and text color are identical ('{}') — text will be invisible", fg),
-                hint: Some("Choose contrasting background and text colors (WCAG contrast >= 4.5:1).".to_string()),
-            });
+    // UI026 + UI032: Real WCAG 2.1 luminance contrast check
+    let effective_bg = bg_color
+        .as_ref()
+        .map(|(c, _, _)| c.as_str())
+        .unwrap_or(inherited_bg);
+    if let Some((ref fg, fl, fc)) = fg_color {
+        if let Some(ratio) = wcag_contrast_ratio(effective_bg, fg) {
+            if ratio < 1.05 {
+                diags.push(UiDiagnostic {
+                    severity: UiSeverity::Warning,
+                    code: "UI026".to_string(),
+                    ui_name: ui_name.to_string(),
+                    line: fl,
+                    col: fc,
+                    message: format!(
+                        "Background ('{}') and text color ('{}') are identical (contrast {:.2}:1) — text will be invisible",
+                        effective_bg, fg, ratio
+                    ),
+                    hint: Some("Choose contrasting background and text colors (WCAG AA >= 4.5:1).".to_string()),
+                    widget_id: wid.clone(),
+                });
+            } else if ratio < 4.5 {
+                diags.push(UiDiagnostic {
+                    severity: UiSeverity::Warning,
+                    code: "UI032".to_string(),
+                    ui_name: ui_name.to_string(),
+                    line: fl,
+                    col: fc,
+                    message: format!(
+                        "Low WCAG text contrast {:.2}:1 between '{}' and '{}' (minimum 4.5:1)",
+                        ratio, fg, effective_bg
+                    ),
+                    hint: Some("Increase lightness difference between foreground and background colors.".to_string()),
+                    widget_id: wid,
+                });
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_node(
     ui_name: &str,
     node: &UiNode,
     depth: usize,
+    inherited_bg: &str,
     known_functions: &HashSet<String>,
     known_ui_targets: &HashSet<String>,
+    referenced_routes: &mut HashSet<String>,
     seen_ids: &mut HashMap<String, usize>,
     diags: &mut Vec<UiDiagnostic>,
 ) {
-    // UI028: Excessive UI nesting depth (> 10 levels) hurts Android view inflation performance
+    let wid = get_prop(&node.props, "id").map(|p| expr_to_display(&p.value));
+
     if depth > 10 {
         diags.push(UiDiagnostic {
             severity: UiSeverity::Warning,
@@ -482,13 +610,15 @@ fn verify_node(
             line: node.line,
             col: node.col,
             message: format!("UI widget '{}' is nested {} levels deep (> 10)", node.widget, depth),
-            hint: Some("Flatten layout hierarchy or extract a reusable `component` to keep 60/120fps inflation fast.".to_string()),
+            hint: Some("Flatten layout hierarchy or extract a reusable `component`.".to_string()),
+            widget_id: wid.clone(),
         });
     }
+
     if !KNOWN_WIDGETS.contains(&node.widget.as_str()) {
         let hint = closest_widget(&node.widget)
             .map(|s| format!("Did you mean '{}'?", s))
-            .unwrap_or_else(|| "Use a standard Synvra widget (header, text, button, toggle, slider, input, row, column, section, card, list, item, divider).".to_string());
+            .unwrap_or_else(|| "Use a standard Synvra widget (header, text, button, toggle, slider, input, row, column, grid, section, card, list, item, divider).".to_string());
         diags.push(UiDiagnostic {
             severity: UiSeverity::Error,
             code: "UI010".to_string(),
@@ -497,6 +627,7 @@ fn verify_node(
             col: node.col,
             message: format!("Unknown UI widget '{}'", node.widget),
             hint: Some(hint),
+            widget_id: wid.clone(),
         });
     }
 
@@ -511,6 +642,7 @@ fn verify_node(
                 col: id_prop.col,
                 message: format!("Widget '{}' has an empty id", node.widget),
                 hint: Some("Provide a unique non-empty id string.".to_string()),
+                widget_id: None,
             });
         } else if let Some(prev_line) = seen_ids.insert(id_str.clone(), id_prop.line) {
             diags.push(UiDiagnostic {
@@ -524,16 +656,30 @@ fn verify_node(
                     id_str, ui_name, prev_line
                 ),
                 hint: Some("Give every widget inside the same panel/menu a unique id.".to_string()),
+                widget_id: Some(id_str),
             });
         }
     }
 
-    validate_props(ui_name, &node.props, known_functions, known_ui_targets, diags);
+    let cur_bg = get_prop(&node.props, "bg")
+        .or_else(|| get_prop(&node.props, "background"))
+        .and_then(|p| expr_as_str(&p.value))
+        .unwrap_or_else(|| inherited_bg.to_string());
 
-    // UI024: Interactive/stateful controls should have an id for reliable binding & testing
+    validate_props(
+        ui_name,
+        wid.as_deref(),
+        &node.props,
+        &cur_bg,
+        known_functions,
+        known_ui_targets,
+        referenced_routes,
+        diags,
+    );
+
     if (INTERACTIVE_ACTION_WIDGETS.contains(&node.widget.as_str())
         || STATEFUL_WIDGETS.contains(&node.widget.as_str()))
-        && get_prop(&node.props, "id").is_none()
+        && wid.is_none()
     {
         diags.push(UiDiagnostic {
             severity: UiSeverity::Warning,
@@ -542,11 +688,11 @@ fn verify_node(
             line: node.line,
             col: node.col,
             message: format!("Interactive widget '{}' has no 'id' property", node.widget),
-            hint: Some("Add a unique `id: \"...\"` for deterministic state binding and automated UI testing.".to_string()),
+            hint: Some("Add a unique `id: \"...\"` for deterministic state binding and UI testing.".to_string()),
+            widget_id: None,
         });
     }
 
-    // UI025: Touch target accessibility check (Android/MD3 minimum ~36-48dp)
     if INTERACTIVE_ACTION_WIDGETS.contains(&node.widget.as_str())
         || matches!(node.widget.as_str(), "toggle" | "switch" | "checkbox" | "radio")
     {
@@ -564,7 +710,8 @@ fn verify_node(
                                 "Interactive widget '{}' has small touch target {}={}px (< 36px)",
                                 node.widget, dim, v
                             ),
-                            hint: Some("Use at least 40-48px for comfortable touch targets.".to_string()),
+                            hint: Some("Use at least 44-48px for comfortable touch targets.".to_string()),
+                            widget_id: wid.clone(),
                         });
                     }
                 }
@@ -572,7 +719,6 @@ fn verify_node(
         }
     }
 
-    // UI027: Input widgets should have placeholder/hint/label
     if matches!(node.widget.as_str(), "input" | "textarea") {
         let has_prompt = node
             .props
@@ -586,12 +732,12 @@ fn verify_node(
                 line: node.line,
                 col: node.col,
                 message: format!("Input widget '{}' has no label, placeholder, or hint", node.widget),
-                hint: Some("Add `label: \"...\"` or `placeholder: \"...\"` so users know what to enter.".to_string()),
+                hint: Some("Add `label: \"...\"` or `placeholder: \"...\"`.".to_string()),
+                widget_id: wid.clone(),
             });
         }
     }
 
-    // Interactive buttons must have an action/handler/route
     if INTERACTIVE_ACTION_WIDGETS.contains(&node.widget.as_str()) {
         let has_handler = node
             .props
@@ -606,6 +752,7 @@ fn verify_node(
                 col: node.col,
                 message: format!("Interactive widget '{}' has no on_click/action/route handler", node.widget),
                 hint: Some("Add `on_click: myHandler` or `route: \"TargetScreen\"`.".to_string()),
+                widget_id: wid.clone(),
             });
         }
         let has_label = node
@@ -620,12 +767,12 @@ fn verify_node(
                 line: node.line,
                 col: node.col,
                 message: format!("Widget '{}' has no text, label, or icon", node.widget),
-                hint: Some("Add `text: \"Label\"` or `icon: \"settings\"` for visible/accessible UI.".to_string()),
+                hint: Some("Add `text: \"Label\"` or `icon: \"settings\"`.".to_string()),
+                widget_id: wid.clone(),
             });
         }
     }
 
-    // Stateful controls should have key or on_change
     if STATEFUL_WIDGETS.contains(&node.widget.as_str()) {
         let has_binding = node
             .props
@@ -640,17 +787,32 @@ fn verify_node(
                 col: node.col,
                 message: format!("Stateful widget '{}' has no 'key', 'bind', or 'on_change'", node.widget),
                 hint: Some("Bind state with `key: \"setting_key\"` or handle changes via `on_change: handler`.".to_string()),
+                widget_id: wid.clone(),
             });
         }
     }
 
-    // Slider range checks
     if node.widget == "slider" {
         let min_v = get_prop(&node.props, "min").and_then(|p| expr_as_f64(&p.value));
         let max_v = get_prop(&node.props, "max").and_then(|p| expr_as_f64(&p.value));
+        let step_v = get_prop(&node.props, "step").and_then(|p| expr_as_f64(&p.value));
         let cur_v = get_prop(&node.props, "value")
             .or_else(|| get_prop(&node.props, "default"))
             .and_then(|p| expr_as_f64(&p.value));
+        if let Some(st) = step_v {
+            if st <= 0.0 {
+                diags.push(UiDiagnostic {
+                    severity: UiSeverity::Error,
+                    code: "UI051".to_string(),
+                    ui_name: ui_name.to_string(),
+                    line: node.line,
+                    col: node.col,
+                    message: format!("Slider step ({}) must be strictly positive (> 0)", st),
+                    hint: Some("Set `step` to a positive value (e.g. `step: 1` or `step: 5`).".to_string()),
+                    widget_id: wid.clone(),
+                });
+            }
+        }
         if let (Some(lo), Some(hi)) = (min_v, max_v) {
             if lo >= hi {
                 diags.push(UiDiagnostic {
@@ -661,6 +823,7 @@ fn verify_node(
                     col: node.col,
                     message: format!("Slider min ({}) must be strictly less than max ({})", lo, hi),
                     hint: Some("Ensure `min < max` on slider widgets.".to_string()),
+                    widget_id: wid.clone(),
                 });
             } else if let Some(val) = cur_v {
                 if val < lo || val > hi {
@@ -672,13 +835,32 @@ fn verify_node(
                         col: node.col,
                         message: format!("Slider value ({}) is outside [min={}, max={}]", val, lo, hi),
                         hint: Some(format!("Clamp value between {} and {}.", lo, hi)),
+                        widget_id: wid.clone(),
                     });
+                } else if let Some(st) = step_v {
+                    if st > 0.0 {
+                        let rem = ((val - lo) / st).fract().abs();
+                        if rem > 1e-6 && (1.0 - rem) > 1e-6 {
+                            diags.push(UiDiagnostic {
+                                severity: UiSeverity::Error,
+                                code: "UI051".to_string(),
+                                ui_name: ui_name.to_string(),
+                                line: node.line,
+                                col: node.col,
+                                message: format!(
+                                    "Slider value ({}) is not aligned to step {} from min {}",
+                                    val, st, lo
+                                ),
+                                hint: Some(format!("Pick a value matching `{} + k * {}`.", lo, st)),
+                                widget_id: wid.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Non-container widgets should not have children
     if !node.children.is_empty() && !CONTAINER_WIDGETS.contains(&node.widget.as_str()) {
         diags.push(UiDiagnostic {
             severity: UiSeverity::Error,
@@ -687,12 +869,12 @@ fn verify_node(
             line: node.line,
             col: node.col,
             message: format!("Leaf widget '{}' cannot contain child widgets", node.widget),
-            hint: Some("Move child widgets into a container such as row, column, card, or section.".to_string()),
+            hint: Some("Move child widgets into a container such as row, column, grid, card, or section.".to_string()),
+            widget_id: wid.clone(),
         });
     }
 
-    // Empty container warning
-    if node.children.is_empty() && matches!(node.widget.as_str(), "row" | "column" | "section" | "card" | "tabs") {
+    if node.children.is_empty() && matches!(node.widget.as_str(), "row" | "column" | "grid" | "section" | "card" | "tabs") {
         diags.push(UiDiagnostic {
             severity: UiSeverity::Warning,
             code: "UI019".to_string(),
@@ -701,11 +883,22 @@ fn verify_node(
             col: node.col,
             message: format!("Container widget '{}' is empty", node.widget),
             hint: Some("Add child widgets or remove the empty container.".to_string()),
+            widget_id: wid,
         });
     }
 
     for child in &node.children {
-        verify_node(ui_name, child, depth + 1, known_functions, known_ui_targets, seen_ids, diags);
+        verify_node(
+            ui_name,
+            child,
+            depth + 1,
+            &cur_bg,
+            known_functions,
+            known_ui_targets,
+            referenced_routes,
+            seen_ids,
+            diags,
+        );
     }
 }
 
@@ -724,12 +917,41 @@ fn default_widget_height(widget: &str) -> i32 {
     }
 }
 
+fn node_is_visible(props: &[UiProp]) -> bool {
+    if get_prop(props, "visible").and_then(|p| expr_as_bool(&p.value)) == Some(false) {
+        return false;
+    }
+    if get_prop(props, "hidden").and_then(|p| expr_as_bool(&p.value)) == Some(true) {
+        return false;
+    }
+    true
+}
+
+fn node_is_enabled(props: &[UiProp]) -> bool {
+    if get_prop(props, "enabled").and_then(|p| expr_as_bool(&p.value)) == Some(false) {
+        return false;
+    }
+    if get_prop(props, "disabled").and_then(|p| expr_as_bool(&p.value)) == Some(true) {
+        return false;
+    }
+    true
+}
+
+/// Computes unified deterministic layout (100% identical coordinate system for JSON, ASCII, SVG, and PNG!).
 pub fn compute_layout(decl: &UiDecl) -> PreviewTree {
-    let w = get_prop(&decl.props, "width")
-        .and_then(|p| expr_as_i32(&p.value))
+    compute_layout_for_viewport(decl, None, None)
+}
+
+pub fn compute_layout_for_viewport(
+    decl: &UiDecl,
+    override_w: Option<i32>,
+    override_h: Option<i32>,
+) -> PreviewTree {
+    let w = override_w
+        .or_else(|| get_prop(&decl.props, "width").and_then(|p| expr_as_i32(&p.value)))
         .unwrap_or(360);
-    let h = get_prop(&decl.props, "height")
-        .and_then(|p| expr_as_i32(&p.value))
+    let h = override_h
+        .or_else(|| get_prop(&decl.props, "height").and_then(|p| expr_as_i32(&p.value)))
         .unwrap_or(640);
     let pad = get_prop(&decl.props, "padding")
         .and_then(|p| expr_as_i32(&p.value))
@@ -746,11 +968,13 @@ pub fn compute_layout(decl: &UiDecl) -> PreviewTree {
         .unwrap_or_else(|| "#121316".to_string());
 
     let inner_w = (w - pad * 2).max(1);
-    let mut cursor_y = pad;
+    let mut cursor_y = TOP_BAR_HEIGHT + pad;
     let mut children = Vec::new();
     for child in &decl.children {
-        let laid = layout_node(child, pad, cursor_y, inner_w);
-        cursor_y += laid.rect.h + gap;
+        let laid = layout_node(child, pad, cursor_y, inner_w, true, true);
+        if laid.visible {
+            cursor_y += laid.rect.h + gap;
+        }
         children.push(laid);
     }
 
@@ -764,9 +988,21 @@ pub fn compute_layout(decl: &UiDecl) -> PreviewTree {
     }
 }
 
-fn layout_node(node: &UiNode, x: i32, y: i32, avail_w: i32) -> PreviewNode {
+fn layout_node(
+    node: &UiNode,
+    x: i32,
+    y: i32,
+    avail_w: i32,
+    parent_visible: bool,
+    parent_enabled: bool,
+) -> PreviewNode {
+    let visible = parent_visible && node_is_visible(&node.props);
+    let enabled = parent_enabled && node_is_enabled(&node.props);
     let explicit_w = get_prop(&node.props, "width").and_then(|p| expr_as_i32(&p.value));
     let explicit_h = get_prop(&node.props, "height").and_then(|p| expr_as_i32(&p.value));
+    let margin = get_prop(&node.props, "margin")
+        .and_then(|p| expr_as_i32(&p.value))
+        .unwrap_or(0);
     let pad = get_prop(&node.props, "padding")
         .and_then(|p| expr_as_i32(&p.value))
         .unwrap_or(if matches!(node.widget.as_str(), "card" | "section") { 12 } else { 0 });
@@ -774,30 +1010,84 @@ fn layout_node(node: &UiNode, x: i32, y: i32, avail_w: i32) -> PreviewNode {
         .and_then(|p| expr_as_i32(&p.value))
         .unwrap_or(8);
 
-    let w = explicit_w.unwrap_or(avail_w);
+    let x = x + margin;
+    let y = y + margin;
+    let w = if !visible {
+        0
+    } else {
+        explicit_w.unwrap_or((avail_w - margin * 2).max(1))
+    };
+
     let mut children = Vec::new();
-    let computed_h = if node.widget == "row" || node.widget == "toolbar" || node.widget == "nav" || node.widget == "tabs" {
-        let count = node.children.len().max(1) as i32;
-        let total_gap = gap * (count - 1).max(0);
-        let child_w = ((w - pad * 2 - total_gap) / count).max(24);
+    let computed_h = if !visible {
+        for c in &node.children {
+            children.push(layout_node(c, x, y, 0, false, enabled));
+        }
+        0
+    } else if matches!(node.widget.as_str(), "row" | "toolbar" | "nav" | "tabs") {
+        let vis_count = node
+            .children
+            .iter()
+            .filter(|c| node_is_visible(&c.props))
+            .count()
+            .max(1) as i32;
+        let total_gap = gap * (vis_count - 1).max(0);
+        let child_w = ((w - pad * 2 - total_gap) / vis_count).max(24);
         let mut cx = x + pad;
         let mut max_h = default_widget_height(&node.widget);
         for c in &node.children {
-            let laid = layout_node(c, cx, y + pad, child_w);
-            cx += laid.rect.w + gap;
-            if laid.rect.h > max_h {
-                max_h = laid.rect.h;
+            let laid = layout_node(c, cx, y + pad, child_w, visible, enabled);
+            if laid.visible {
+                cx += laid.rect.w + gap;
+                if laid.rect.h > max_h {
+                    max_h = laid.rect.h;
+                }
             }
             children.push(laid);
         }
         explicit_h.unwrap_or(max_h + pad * 2)
+    } else if node.widget == "grid" {
+        let cols = get_prop(&node.props, "columns")
+            .and_then(|p| expr_as_i32(&p.value))
+            .unwrap_or(2)
+            .max(1);
+        let total_gap_x = gap * (cols - 1).max(0);
+        let cell_w = ((w - pad * 2 - total_gap_x) / cols).max(24);
+        let mut cy = y + pad;
+        let mut col_idx = 0i32;
+        let mut row_h = 0i32;
+        for c in &node.children {
+            let cx = x + pad + col_idx * (cell_w + gap);
+            let laid = layout_node(c, cx, cy, cell_w, visible, enabled);
+            if laid.visible {
+                if laid.rect.h > row_h {
+                    row_h = laid.rect.h;
+                }
+                col_idx += 1;
+                if col_idx >= cols {
+                    col_idx = 0;
+                    cy += row_h + gap;
+                    row_h = 0;
+                }
+            }
+            children.push(laid);
+        }
+        if col_idx > 0 {
+            cy += row_h;
+        } else if cy > y + pad {
+            cy -= gap;
+        }
+        let content_h = (cy - y + pad).max(default_widget_height("grid"));
+        explicit_h.unwrap_or(content_h)
     } else if !node.children.is_empty() {
         let inner_w = (w - pad * 2).max(24);
         let title_offset = if get_prop(&node.props, "title").is_some() { 26 } else { 0 };
         let mut cy = y + pad + title_offset;
         for c in &node.children {
-            let laid = layout_node(c, x + pad, cy, inner_w);
-            cy += laid.rect.h + gap;
+            let laid = layout_node(c, x + pad, cy, inner_w, visible, enabled);
+            if laid.visible {
+                cy += laid.rect.h + gap;
+            }
             children.push(laid);
         }
         let content_h = (cy - y - gap + pad).max(default_widget_height(&node.widget));
@@ -821,6 +1111,8 @@ fn layout_node(node: &UiNode, x: i32, y: i32, avail_w: i32) -> PreviewNode {
         widget: node.widget.clone(),
         id,
         text,
+        visible,
+        enabled,
         props,
         rect: ComputedRect {
             x,
@@ -832,14 +1124,19 @@ fn layout_node(node: &UiNode, x: i32, y: i32, avail_w: i32) -> PreviewNode {
     }
 }
 
-fn check_layout_overflow(
+/// Recursive overflow checker: catches BOTH top-level AND nested container overflows (`UI020`/`UI021`/`UI035`)!
+fn check_layout_overflow_recursive(
     ui_name: &str,
     parent_rect: &ComputedRect,
     children: &[PreviewNode],
+    parent_is_scrollable: bool,
     line: usize,
     diags: &mut Vec<UiDiagnostic>,
 ) {
     for c in children {
+        if !c.visible {
+            continue;
+        }
         if c.rect.x + c.rect.w > parent_rect.x + parent_rect.w {
             diags.push(UiDiagnostic {
                 severity: UiSeverity::Warning,
@@ -848,16 +1145,17 @@ fn check_layout_overflow(
                 line,
                 col: 1,
                 message: format!(
-                    "Widget '{}' (id={}) overflows horizontal bounds ({}px > {}px)",
+                    "Widget '{}' (id={}) overflows horizontal parent bounds ({}px > {}px)",
                     c.widget,
                     c.id.as_deref().unwrap_or("<anon>"),
                     c.rect.x + c.rect.w,
                     parent_rect.x + parent_rect.w
                 ),
-                hint: Some("Reduce widget width/gap or place inside a scrollable container.".to_string()),
+                hint: Some("Reduce widget width/gap or place inside a horizontal scroll container.".to_string()),
+                widget_id: c.id.clone(),
             });
         }
-        if c.rect.y + c.rect.h > parent_rect.y + parent_rect.h {
+        if !parent_is_scrollable && c.rect.y + c.rect.h > parent_rect.y + parent_rect.h {
             diags.push(UiDiagnostic {
                 severity: UiSeverity::Warning,
                 code: "UI021".to_string(),
@@ -865,19 +1163,23 @@ fn check_layout_overflow(
                 line,
                 col: 1,
                 message: format!(
-                    "Widget '{}' (id={}) exceeds vertical panel height ({}px > {}px)",
+                    "Widget '{}' (id={}) exceeds vertical parent height ({}px > {}px)",
                     c.widget,
                     c.id.as_deref().unwrap_or("<anon>"),
                     c.rect.y + c.rect.h,
                     parent_rect.y + parent_rect.h
                 ),
                 hint: Some("Increase container height or wrap children in a `scroll` container.".to_string()),
+                widget_id: c.id.clone(),
             });
+        }
+        if !c.children.is_empty() {
+            let is_scroll = c.widget == "scroll" || c.widget == "list";
+            check_layout_overflow_recursive(ui_name, &c.rect, &c.children, is_scroll, line, diags);
         }
     }
 }
 
-/// Renders a 100% deterministic Unicode wireframe preview of a UI declaration BEFORE compilation.
 pub fn render_ascii_preview(tree: &PreviewTree) -> String {
     let width = 68usize;
     let inner = width - 4;
@@ -897,7 +1199,9 @@ pub fn render_ascii_preview(tree: &PreviewTree) -> String {
     out.push_str(&format!("├{}┤\n", "─".repeat(width - 2)));
 
     for child in &tree.children {
-        render_node_ascii(child, 0, inner, &mut out);
+        if child.visible {
+            render_node_ascii(child, 0, inner, &mut out);
+        }
     }
 
     out.push_str(&format!("└{}┘\n", "─".repeat(width - 2)));
@@ -905,12 +1209,11 @@ pub fn render_ascii_preview(tree: &PreviewTree) -> String {
 }
 
 fn render_node_ascii(node: &PreviewNode, depth: usize, inner: usize, out: &mut String) {
+    if !node.visible {
+        return;
+    }
     let indent = "  ".repeat(depth);
-    let id_tag = node
-        .id
-        .as_deref()
-        .map(|s| format!("#{}", s))
-        .unwrap_or_default();
+    let id_tag = node.id.as_deref().map(|s| format!("#{}", s)).unwrap_or_default();
     let label = node.text.as_deref().unwrap_or("");
     let prop_val = |k: &str| -> Option<&str> {
         node.props.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str())
@@ -931,7 +1234,14 @@ fn render_node_ascii(node: &PreviewNode, depth: usize, inner: usize, out: &mut S
                 Some("true") => "ON",
                 _ => "OFF",
             };
-            format!("{}({}) {} {} {}", indent, state, label, id_tag, prop_val("key").map(|k| format!("key={}", k)).unwrap_or_default())
+            format!(
+                "{}({}) {} {} {}",
+                indent,
+                state,
+                label,
+                id_tag,
+                prop_val("key").map(|k| format!("key={}", k)).unwrap_or_default()
+            )
         }
         "slider" => {
             let lo = prop_val("min").unwrap_or("0");
@@ -949,20 +1259,19 @@ fn render_node_ascii(node: &PreviewNode, depth: usize, inner: usize, out: &mut S
             let items: Vec<String> = node
                 .children
                 .iter()
-                .map(|c| {
-                    let t = c.text.as_deref().unwrap_or(&c.widget);
-                    format!("[{}]", t)
-                })
+                .filter(|c| c.visible)
+                .map(|c| format!("[{}]", c.text.as_deref().unwrap_or(&c.widget)))
                 .collect();
             format!(
                 "{}<{}> {}  ({}x{} @{},{})",
-                indent,
-                node.widget,
-                items.join(" "),
-                node.rect.w,
-                node.rect.h,
-                node.rect.x,
-                node.rect.y
+                indent, node.widget, items.join(" "), node.rect.w, node.rect.h, node.rect.x, node.rect.y
+            )
+        }
+        "grid" => {
+            let cols = prop_val("columns").unwrap_or("2");
+            format!(
+                "{}▸ GRID({} cols) {} ({}x{} @{},{})",
+                indent, cols, id_tag, node.rect.w, node.rect.h, node.rect.x, node.rect.y
             )
         }
         "section" | "card" | "column" | "list" | "scroll" => {
@@ -994,7 +1303,6 @@ fn render_node_ascii(node: &PreviewNode, depth: usize, inner: usize, out: &mut S
     }
 }
 
-/// Renders a 100% deterministic JSON layout tree for AI agents to parse programmatically.
 pub fn render_json_preview(trees: &[PreviewTree]) -> String {
     let mut out = String::from("[\n");
     for (i, t) in trees.iter().enumerate() {
@@ -1035,6 +1343,8 @@ fn write_node_json(n: &PreviewNode, indent: usize, out: &mut String) {
     if let Some(ref text) = n.text {
         out.push_str(&format!("{}  \"text\": \"{}\",\n", pad, escape_json(text)));
     }
+    out.push_str(&format!("{}  \"visible\": {},\n", pad, n.visible));
+    out.push_str(&format!("{}  \"enabled\": {},\n", pad, n.enabled));
     out.push_str(&format!(
         "{}  \"rect\": {{\"x\": {}, \"y\": {}, \"w\": {}, \"h\": {}}},\n",
         pad, n.rect.x, n.rect.y, n.rect.w, n.rect.h
@@ -1079,8 +1389,6 @@ pub fn escape_json(s: &str) -> String {
     out
 }
 
-/// Converts a `UiDecl` into a synthetic Synvra `TypeDecl` so it compiles cleanly into DEX
-/// with `describe() -> String` and `title() -> String` and `widgetCount() -> i32` methods!
 pub fn lower_ui_decl_to_type(decl: &UiDecl) -> crate::ast::TypeDecl {
     use crate::ast::*;
     let tree = compute_layout(decl);

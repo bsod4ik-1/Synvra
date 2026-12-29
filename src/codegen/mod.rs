@@ -71,6 +71,7 @@ pub struct Codegen {
     var_count: u8,
     temp_reg: u8,
     max_reg: u8,
+    reg_overflow: Option<String>,
     var_map: HashMap<String, u8>,
     var_types: HashMap<String, Type>,
     reg_types: HashMap<u8, String>,
@@ -112,6 +113,7 @@ pub struct Codegen {
     ret_var_ref: Option<u8>,
     pending_singleton_desc: Option<String>,
     extension_methods: Vec<ExtensionMethodInfo>,
+    native_methods: HashSet<(String, String)>,
     errdefer_counter: usize,
     old_captured_regs: HashMap<String, u8>,
     current_type_invariants: Vec<Expr>,
@@ -325,6 +327,7 @@ impl Codegen {
             var_count: 0,
             temp_reg: 0,
             max_reg: 0,
+            reg_overflow: None,
             var_map: HashMap::new(),
             var_types: HashMap::new(),
             reg_types: HashMap::new(),
@@ -356,6 +359,7 @@ impl Codegen {
             ret_var_ref: None,
             pending_singleton_desc: None,
             extension_methods: Vec::new(),
+            native_methods: HashSet::new(),
             errdefer_counter: 0,
             old_captured_regs: HashMap::new(),
             current_type_invariants: Vec::new(),
@@ -371,7 +375,20 @@ impl Codegen {
         }
     }
 
+    fn record_reg_overflow(&mut self, needed: u16) {
+        if self.reg_overflow.is_none() {
+            self.reg_overflow = Some(format!(
+                "DEX001: Register limit exceeded in '{}' (needed >= {} local/temp registers; safe limit is {}). Split this function into smaller helpers.",
+                self.current_func_name, needed, PARAM_REG_BASE
+            ));
+        }
+    }
+
     fn alloc_var(&mut self) -> u8 {
+        if self.var_count >= PARAM_REG_BASE - 1 {
+            self.record_reg_overflow(self.var_count as u16 + 1);
+            return PARAM_REG_BASE - 2;
+        }
         let r = self.var_count;
         self.var_count += 1;
         if self.temp_reg < self.var_count {
@@ -385,6 +402,10 @@ impl Codegen {
 
     fn alloc_var_desc(&mut self, desc: &str) -> u8 {
         let size = desc_reg_size(desc) as u8;
+        if (self.var_count as u16) + (size as u16) >= PARAM_REG_BASE as u16 {
+            self.record_reg_overflow((self.var_count as u16) + (size as u16));
+            return PARAM_REG_BASE - 2;
+        }
         let r = self.var_count;
         self.var_count += size;
         if self.temp_reg < self.var_count {
@@ -403,6 +424,10 @@ impl Codegen {
     }
 
     fn alloc_reg(&mut self) -> u8 {
+        if self.temp_reg >= PARAM_REG_BASE - 1 {
+            self.record_reg_overflow(self.temp_reg as u16 + 1);
+            return PARAM_REG_BASE - 2;
+        }
         let r = self.temp_reg;
         self.temp_reg += 1;
         if self.temp_reg > self.max_reg {
@@ -413,6 +438,10 @@ impl Codegen {
 
     fn alloc_reg_desc(&mut self, desc: &str) -> u8 {
         let size = desc_reg_size(desc) as u8;
+        if (self.temp_reg as u16) + (size as u16) >= PARAM_REG_BASE as u16 {
+            self.record_reg_overflow((self.temp_reg as u16) + (size as u16));
+            return PARAM_REG_BASE - 2;
+        }
         let r = self.temp_reg;
         self.temp_reg += size;
         if self.temp_reg > self.max_reg {
@@ -799,10 +828,16 @@ impl Codegen {
                     continue;
                 }
                 let td = &m.types[td_idx];
+                let td_desc = format!("L{};", td_internal);
+                if let Some(nlib) = m.native_libs.iter().find(|n| n.alias == td.name) {
+                    for nf in &nlib.functions {
+                        self.native_methods.insert((td_desc.clone(), nf.name.clone()));
+                    }
+                }
                 units.push(ClassUnit {
                     src_file: src_file.clone(),
                     internal: td_internal.clone(),
-                    desc: format!("L{};", td_internal),
+                    desc: td_desc,
                     module_idx,
                     is_object: td.kind == TypeDeclKind::Object,
                     include_module_items: false,
@@ -1540,7 +1575,6 @@ impl Codegen {
         owner_desc: &str,
         func: &FunctionDef,
     ) -> Result<(), String> {
-        let code = self.compile_function(func)?;
         let (ret_desc, param_descs) = self
             .all_module_methods
             .get(&(owner_desc.to_string(), func.name.clone()))
@@ -1555,6 +1589,21 @@ impl Codegen {
                     .collect();
                 (rd, pd)
             });
+
+        if self
+            .native_methods
+            .contains(&(owner_desc.to_string(), func.name.clone()))
+        {
+            class_def.add_native_direct_method(
+                &func.name,
+                &ret_desc,
+                &param_descs,
+                ACC_PUBLIC | ACC_STATIC,
+            );
+            return Ok(());
+        }
+
+        let code = self.compile_function(func)?;
 
         if func.is_static {
             class_def.add_direct_method(
@@ -1622,6 +1671,7 @@ impl Codegen {
         self.var_count = 0;
         self.temp_reg = 0;
         self.max_reg = 0;
+        self.reg_overflow = None;
         self.var_map.clear();
         self.var_types.clear();
         self.reg_types.clear();
@@ -1737,6 +1787,15 @@ impl Codegen {
             }
         });
         let total_registers = (num_locals as u16 + self.ins_size).max(1);
+        if let Some(err) = self.reg_overflow.take() {
+            return Err(err);
+        }
+        if total_registers > 248 {
+            return Err(format!(
+                "DEX001: Total register count {} exceeds safe Dalvik u8 register limit (248) in '{}'",
+                total_registers, self.current_func_name
+            ));
+        }
         asm.set_counts(total_registers, self.ins_size, self.max_outs_size);
         asm.enable_register_optimization();
         Ok(asm.finish())
@@ -1746,6 +1805,7 @@ impl Codegen {
         self.var_count = 0;
         self.temp_reg = 0;
         self.max_reg = 0;
+        self.reg_overflow = None;
         self.var_map.clear();
         self.var_types.clear();
         self.reg_types.clear();
@@ -1924,6 +1984,15 @@ impl Codegen {
         });
 
         let total_registers = (num_locals as u16 + self.ins_size).max(1);
+        if let Some(err) = self.reg_overflow.take() {
+            return Err(err);
+        }
+        if total_registers > 248 {
+            return Err(format!(
+                "DEX001: Total register count {} exceeds safe Dalvik u8 register limit (248) in '{}'",
+                total_registers, self.current_func_name
+            ));
+        }
         asm.set_counts(total_registers, self.ins_size, self.max_outs_size);
         asm.enable_register_optimization();
         Ok(asm.finish())
@@ -3631,7 +3700,7 @@ impl Codegen {
                     _ => match self.var_types.get(target).cloned() {
                         Some(existing) if existing != Type::Inferred => {
                             let existing_desc = self.resolve_type_desc(&existing);
-                            if existing_desc == "F" && val_desc == "I" {
+                            if matches!(existing_desc.as_str(), "F" | "J" | "D") && val_desc == "I" {
                                 existing_desc
                             } else if is_ref_desc(&existing_desc)
                                 && existing_desc != "Ljava/lang/Object;"
@@ -5172,6 +5241,60 @@ impl Codegen {
                         asm.emit(Insn::ConstWide {
                             reg: r,
                             val: (*val as f64).to_bits() as i64,
+                        });
+                        return Ok(r);
+                    }
+                    _ => {}
+                },
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: inner,
+                } => match inner.as_ref() {
+                    Expr::Literal(Literal::Int(v)) => {
+                        let neg = v.wrapping_neg();
+                        match exp {
+                            "I" | "B" | "S" | "C" => {
+                                let r = self.alloc_reg();
+                                self.set_reg_desc(r, exp);
+                                self.emit_const_int_into(r, neg as i32, asm);
+                                return Ok(r);
+                            }
+                            "J" => {
+                                let r = self.alloc_reg_desc("J");
+                                if neg >= i16::MIN as i64 && neg <= i16::MAX as i64 {
+                                    asm.emit(Insn::ConstWide16 { reg: r, val: neg as i16 });
+                                } else if neg >= i32::MIN as i64 && neg <= i32::MAX as i64 {
+                                    asm.emit(Insn::ConstWide32 { reg: r, val: neg as i32 });
+                                } else {
+                                    asm.emit(Insn::ConstWide { reg: r, val: neg });
+                                }
+                                return Ok(r);
+                            }
+                            "F" => {
+                                let r = self.alloc_reg();
+                                self.set_reg_desc(r, "F");
+                                asm.emit(Insn::Const {
+                                    reg: r,
+                                    val: (neg as f32).to_bits() as i32,
+                                });
+                                return Ok(r);
+                            }
+                            "D" => {
+                                let r = self.alloc_reg_desc("D");
+                                asm.emit(Insn::ConstWide {
+                                    reg: r,
+                                    val: (neg as f64).to_bits() as i64,
+                                });
+                                return Ok(r);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Expr::Literal(Literal::Float(v)) if exp == "D" => {
+                        let r = self.alloc_reg_desc("D");
+                        asm.emit(Insn::ConstWide {
+                            reg: r,
+                            val: (-*v).to_bits() as i64,
                         });
                         return Ok(r);
                     }
@@ -7548,7 +7671,7 @@ impl Codegen {
                     .cloned()
             }
             Expr::Unary { op, expr: inner } => match (op, self.eval_comptime_expr(inner)?) {
-                (UnaryOp::Neg, Literal::Int(v)) => Some(Literal::Int((v as i32).wrapping_neg() as i64)),
+                (UnaryOp::Neg, Literal::Int(v)) => Some(Literal::Int(v.wrapping_neg())),
                 (UnaryOp::Neg, Literal::Float(v)) => Some(Literal::Float(-v)),
                 (UnaryOp::Not, Literal::Bool(b)) => Some(Literal::Bool(!b)),
                 _ => None,
@@ -7575,30 +7698,30 @@ impl Codegen {
                 let l = self.eval_comptime_expr(left)?;
                 let r = self.eval_comptime_expr(right)?;
                 match (l, r) {
-                    (Literal::Int(a), Literal::Int(b)) => {
-                        let ai = a as i32;
-                        let bi = b as i32;
-                        match op {
-                            BinaryOp::Add => Some(Literal::Int(ai.wrapping_add(bi) as i64)),
-                            BinaryOp::Sub => Some(Literal::Int(ai.wrapping_sub(bi) as i64)),
-                            BinaryOp::Mul => Some(Literal::Int(ai.wrapping_mul(bi) as i64)),
-                            BinaryOp::Div if bi != 0 => Some(Literal::Int(ai.wrapping_div(bi) as i64)),
-                            BinaryOp::Mod if bi != 0 => Some(Literal::Int(ai.wrapping_rem(bi) as i64)),
-                            BinaryOp::And => Some(Literal::Int((ai & bi) as i64)),
-                            BinaryOp::Or => Some(Literal::Int((ai | bi) as i64)),
-                            BinaryOp::Xor => Some(Literal::Int((ai ^ bi) as i64)),
-                            BinaryOp::Shl => Some(Literal::Int(ai.wrapping_shl(bi as u32) as i64)),
-                            BinaryOp::Shr => Some(Literal::Int(ai.wrapping_shr(bi as u32) as i64)),
-                            BinaryOp::Ushr => Some(Literal::Int(((ai as u32).wrapping_shr(bi as u32)) as i32 as i64)),
-                            BinaryOp::Eq => Some(Literal::Bool(ai == bi)),
-                            BinaryOp::Ne => Some(Literal::Bool(ai != bi)),
-                            BinaryOp::Lt => Some(Literal::Bool(ai < bi)),
-                            BinaryOp::Le => Some(Literal::Bool(ai <= bi)),
-                            BinaryOp::Gt => Some(Literal::Bool(ai > bi)),
-                            BinaryOp::Ge => Some(Literal::Bool(ai >= bi)),
-                            _ => None,
+                    (Literal::Int(a), Literal::Int(b)) => match op {
+                        BinaryOp::Add => Some(Literal::Int(a.wrapping_add(b))),
+                        BinaryOp::Sub => Some(Literal::Int(a.wrapping_sub(b))),
+                        BinaryOp::Mul => Some(Literal::Int(a.wrapping_mul(b))),
+                        BinaryOp::Div if b != 0 && !(a == i64::MIN && b == -1) => {
+                            Some(Literal::Int(a.wrapping_div(b)))
                         }
-                    }
+                        BinaryOp::Mod if b != 0 && !(a == i64::MIN && b == -1) => {
+                            Some(Literal::Int(a.wrapping_rem(b)))
+                        }
+                        BinaryOp::And => Some(Literal::Int(a & b)),
+                        BinaryOp::Or => Some(Literal::Int(a | b)),
+                        BinaryOp::Xor => Some(Literal::Int(a ^ b)),
+                        BinaryOp::Shl => Some(Literal::Int(a.wrapping_shl(b as u32))),
+                        BinaryOp::Shr => Some(Literal::Int(a.wrapping_shr(b as u32))),
+                        BinaryOp::Ushr => Some(Literal::Int(((a as u64).wrapping_shr(b as u32)) as i64)),
+                        BinaryOp::Eq => Some(Literal::Bool(a == b)),
+                        BinaryOp::Ne => Some(Literal::Bool(a != b)),
+                        BinaryOp::Lt => Some(Literal::Bool(a < b)),
+                        BinaryOp::Le => Some(Literal::Bool(a <= b)),
+                        BinaryOp::Gt => Some(Literal::Bool(a > b)),
+                        BinaryOp::Ge => Some(Literal::Bool(a >= b)),
+                        _ => None,
+                    },
                     (Literal::Float(a), Literal::Float(b)) => match op {
                         BinaryOp::Add => Some(Literal::Float(a + b)),
                         BinaryOp::Sub => Some(Literal::Float(a - b)),

@@ -79,16 +79,14 @@ impl ProtoPool {
         if self.is_frozen {
             return;
         }
-        self.protos.sort_by(|a, b| {
-            let a_ret = type_pool.index_of(&a.return_type).unwrap_or(0);
-            let b_ret = type_pool.index_of(&b.return_type).unwrap_or(0);
-            if a_ret != b_ret {
-                return a_ret.cmp(&b_ret);
-            }
-            // Compare parameter lists
-            let a_params: Vec<u32> = a.parameters.iter().map(|p| type_pool.index_of(p).unwrap_or(0)).collect();
-            let b_params: Vec<u32> = b.parameters.iter().map(|p| type_pool.index_of(p).unwrap_or(0)).collect();
-            a_params.cmp(&b_params)
+        self.protos.sort_by_cached_key(|p| {
+            let ret = type_pool.index_of(&p.return_type).unwrap_or(0);
+            let params: Vec<u32> = p
+                .parameters
+                .iter()
+                .map(|param| type_pool.index_of(param).unwrap_or(0))
+                .collect();
+            (ret, params)
         });
 
         self.lookup.clear();

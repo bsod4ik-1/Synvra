@@ -137,6 +137,7 @@ class IntIntMap:
     let vals: [i32]
     let states: [i32]
     let size: i32 = 0
+    let used: i32 = 0
     let cap: i32 = 32
     let mask: i32 = 31
 
@@ -148,6 +149,7 @@ class IntIntMap:
         self.vals = newIntArray(c)
         self.states = newIntArray(c)
         self.size = 0
+        self.used = 0
         self.cap = c
         self.mask = c - 1
 
@@ -167,26 +169,35 @@ class IntIntMap:
         self.cap = newCap
         self.mask = newCap - 1
         self.size = 0
+        self.used = 0
         for i in 0..oldCap:
             if oldStates[i] == 1:
                 self.put(oldKeys[i], oldVals[i])
 
     sync fn put(key: i32, val: i32):
-        if (self.size + 1) * 10 >= self.cap * 7:
-            self.rehash(self.cap * 2)
+        if (self.used + 1) * 10 >= self.cap * 7:
+            let nextCap = (self.size + 1) * 10 >= self.cap * 7 ? self.cap * 2 : self.cap
+            self.rehash(nextCap)
         let m = self.mask
         let idx = IntIntMap.mixHash(key) & m
         let ks = self.keys
         let vs = self.vals
         let st = self.states
         let firstTomb = -1
-        while true:
+        let probes = 0
+        let limit = self.cap
+        while probes < limit:
             let s = st[idx]
             if s == 0:
-                let target = firstTomb >= 0 ? firstTomb : idx
-                ks[target] = key
-                vs[target] = val
-                st[target] = 1
+                if firstTomb >= 0:
+                    ks[firstTomb] = key
+                    vs[firstTomb] = val
+                    st[firstTomb] = 1
+                else:
+                    ks[idx] = key
+                    vs[idx] = val
+                    st[idx] = 1
+                    self.used = self.used + 1
                 self.size = self.size + 1
                 return
             elif s == 2:
@@ -196,6 +207,15 @@ class IntIntMap:
                 vs[idx] = val
                 return
             idx = (idx + 1) & m
+            probes = probes + 1
+        if firstTomb >= 0:
+            ks[firstTomb] = key
+            vs[firstTomb] = val
+            st[firstTomb] = 1
+            self.size = self.size + 1
+            return
+        self.rehash(self.cap * 2)
+        self.put(key, val)
 
     sync fn get(key: i32, defaultVal: i32 = 0) -> i32:
         let m = self.mask
@@ -265,6 +285,7 @@ class IntObjMap:
     let vals: [Object]
     let states: [i32]
     let size: i32 = 0
+    let used: i32 = 0
     let cap: i32 = 32
     let mask: i32 = 31
 
@@ -276,6 +297,7 @@ class IntObjMap:
         self.vals = newObjectArray(c)
         self.states = newIntArray(c)
         self.size = 0
+        self.used = 0
         self.cap = c
         self.mask = c - 1
 
@@ -290,26 +312,35 @@ class IntObjMap:
         self.cap = newCap
         self.mask = newCap - 1
         self.size = 0
+        self.used = 0
         for i in 0..oldCap:
             if oldStates[i] == 1:
                 self.put(oldKeys[i], oldVals[i])
 
     sync fn put(key: i32, val: Object):
-        if (self.size + 1) * 10 >= self.cap * 7:
-            self.rehash(self.cap * 2)
+        if (self.used + 1) * 10 >= self.cap * 7:
+            let nextCap = (self.size + 1) * 10 >= self.cap * 7 ? self.cap * 2 : self.cap
+            self.rehash(nextCap)
         let m = self.mask
         let idx = IntIntMap.mixHash(key) & m
         let ks = self.keys
         let vs = self.vals
         let st = self.states
         let firstTomb = -1
-        while true:
+        let probes = 0
+        let limit = self.cap
+        while probes < limit:
             let s = st[idx]
             if s == 0:
-                let target = firstTomb >= 0 ? firstTomb : idx
-                ks[target] = key
-                vs[target] = val
-                st[target] = 1
+                if firstTomb >= 0:
+                    ks[firstTomb] = key
+                    vs[firstTomb] = val
+                    st[firstTomb] = 1
+                else:
+                    ks[idx] = key
+                    vs[idx] = val
+                    st[idx] = 1
+                    self.used = self.used + 1
                 self.size = self.size + 1
                 return
             elif s == 2:
@@ -319,6 +350,15 @@ class IntObjMap:
                 vs[idx] = val
                 return
             idx = (idx + 1) & m
+            probes = probes + 1
+        if firstTomb >= 0:
+            ks[firstTomb] = key
+            vs[firstTomb] = val
+            st[firstTomb] = 1
+            self.size = self.size + 1
+            return
+        self.rehash(self.cap * 2)
+        self.put(key, val)
 
     sync fn get(key: i32) -> Object:
         let m = self.mask

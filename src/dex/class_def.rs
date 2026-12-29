@@ -107,6 +107,22 @@ impl ClassDef {
         });
     }
 
+    pub fn add_native_direct_method(
+        &mut self,
+        name: &str,
+        return_type: &str,
+        params: &[String],
+        access_flags: u32,
+    ) {
+        self.direct_methods.push(MethodDef {
+            name: name.to_string(),
+            return_type: return_type.to_string(),
+            params: params.to_vec(),
+            access_flags: access_flags | ACC_NATIVE,
+            code: None,
+        });
+    }
+
     pub fn add_virtual_method(
         &mut self,
         name: &str,

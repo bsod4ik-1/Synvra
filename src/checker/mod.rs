@@ -659,20 +659,43 @@ impl BorrowChecker {
                     }
                     let after_else = self.snapshot_ownership();
                     self.exit_scope();
-                    // Merge: variable is consumed after if/else if consumed on BOTH branches
+                    // Merge:
+                    // - For `linear` types, consumed only if BOTH branches consumed it (else exit_scope catches leak on unconsumed path).
+                    // - For non-linear `no_gc` owned values, moved if EITHER branch moved it (prevents use-after-conditional-move!).
                     for (idx, scope) in self.scopes.iter_mut().enumerate() {
                         if let (Some(tmap), Some(emap)) = (after_then.get(idx), after_else.get(idx)) {
                             for (k, v) in scope.variables.iter_mut() {
-                                if let (Some(OwnershipState::Moved(m)), Some(OwnershipState::Moved(_))) =
-                                    (tmap.get(k), emap.get(k))
-                                {
-                                    v.ownership = OwnershipState::Moved(m.clone());
+                                let t_moved = matches!(tmap.get(k), Some(OwnershipState::Moved(_)));
+                                let e_moved = matches!(emap.get(k), Some(OwnershipState::Moved(_)));
+                                if v.is_linear {
+                                    if let (Some(OwnershipState::Moved(m)), true) = (tmap.get(k), e_moved) {
+                                        v.ownership = OwnershipState::Moved(m.clone());
+                                    }
+                                } else if t_moved || e_moved {
+                                    let reason = match (tmap.get(k), emap.get(k)) {
+                                        (Some(OwnershipState::Moved(m)), _) => format!("{} (conditional branch)", m),
+                                        (_, Some(OwnershipState::Moved(m))) => format!("{} (conditional branch)", m),
+                                        _ => "conditional branch".to_string(),
+                                    };
+                                    v.ownership = OwnershipState::Moved(reason);
                                 }
                             }
                         }
                     }
                 } else {
                     self.restore_ownership(&before);
+                    // Propagate conditional moves of non-linear `no_gc` values out of `if` without `else`
+                    for (idx, scope) in self.scopes.iter_mut().enumerate() {
+                        if let Some(tmap) = after_then.get(idx) {
+                            for (k, v) in scope.variables.iter_mut() {
+                                if !v.is_linear {
+                                    if let Some(OwnershipState::Moved(m)) = tmap.get(k) {
+                                        v.ownership = OwnershipState::Moved(format!("{} (conditional if)", m));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Stmt::IfChain { parts, then_branch, else_branch } => {
@@ -794,6 +817,28 @@ impl BorrowChecker {
                         }
                     } else {
                         self.check_expr(expr);
+                    }
+                    // TYPE001: Basic return type compatibility verification (e.g. reject `return "text"` in `-> i32`)
+                    let ret_ty = self.current_return_type.clone();
+                    let val_ty = self.infer_expr_type(expr);
+                    let incompatible = match (&ret_ty, &val_ty) {
+                        (Type::Void, t) if !matches!(t, Type::Void | Type::Inferred) => true,
+                        (
+                            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool,
+                            Type::Str,
+                        ) => true,
+                        (
+                            Type::Str,
+                            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool,
+                        ) => true,
+                        (Type::Bool, Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 | Type::F32 | Type::F64) => true,
+                        _ => false,
+                    };
+                    if incompatible {
+                        self.errors.push(format!(
+                            "TYPE001: Incompatible return type — function declares {:?} but returned {:?}",
+                            ret_ty, val_ty
+                        ));
                     }
                     // Typed error set validation for `-> T ! ErrorSet`
                     if let Type::TypedErrorUnion(_, err_set_name) = self.current_return_type.clone() {

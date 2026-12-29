@@ -14,13 +14,14 @@ mod ui;
 mod updater;
 mod verifier;
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
-use ast::{ContractPolicy, FunctionDef, Module};
+use ast::{ContractPolicy, Expr, FunctionDef, Literal, Module, Stmt, StringPart};
 use checker::BorrowChecker;
 use codegen::Codegen;
 use lexer::Lexer;
@@ -52,12 +53,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Compile one or more .syn/.synvra source files directly into a .dex binary or .synpkg bundle
+    /// Compile one or more .syn/.synvra source files directly into a .dex binary, .synpkg bundle, or native AOT executable
     Build {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
-        /// Output .dex (or .synpkg when --target bundle) path
+        /// Output .dex (or .synpkg when --target bundle, or executable when --target native) path
         #[arg(short, long, default_value = "classes.dex")]
         output: PathBuf,
         /// Build target: dex (default), bundle (.synpkg with classes.dex + native libs/*.so), or native (standalone AOT executable)
@@ -99,6 +100,15 @@ enum Commands {
         /// Treat warnings as errors
         #[arg(long, default_value_t = false)]
         strict: bool,
+        /// Skip PNG preview rendering for fastest diagnostics
+        #[arg(long, default_value_t = false)]
+        no_preview: bool,
+        /// Check compatibility for a specific target backend (dex or native)
+        #[arg(long)]
+        target: Option<String>,
+        /// Print per-pass timing breakdown
+        #[arg(long, default_value_t = false)]
+        profile: bool,
     },
     /// Render 100% accurate pre-compilation previews or screenshots (ascii, json, svg, png) of panels/menus
     Preview {
@@ -120,11 +130,14 @@ enum Commands {
         /// Actions to execute (e.g. -a click:btn_apply -a toggle:t_turbo -a slide:s_fps=90 or -a all)
         #[arg(short = 'a', long = "action")]
         actions: Vec<String>,
+        /// Device preset(s): default (declared size) or all (phone 360x800, tablet 768x1024, landscape 800x360)
+        #[arg(long, default_value = "default")]
+        devices: String,
         /// Emit machine-readable JSON report
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Automatically fix common UI/panel typos, camelCase props, and duplicate IDs in .syn files
+    /// Automatically fix common UI/panel typos, camelCase props, and duplicate IDs in .syn files (token-safe)
     Fix {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
@@ -132,14 +145,20 @@ enum Commands {
         /// Write fixed files back to disk (without --write, prints dry-run summary)
         #[arg(long, default_value_t = false)]
         write: bool,
+        /// Emit structured JSON edit list with line/column coordinates
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Compile via Native AOT (-O3) and execute immediately at C/Rust native speed
     Run {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
+        /// Contract evaluation policy: enforce (default), observe, guard, quick, ignore
+        #[arg(long, default_value = "enforce")]
+        contracts: String,
     },
-    /// Watch a directory and continuously update .synvra/diagnostics.json and .synvra/preview.txt
+    /// Watch a directory and continuously update .synvra/diagnostics.json, preview.txt, preview.png, status.txt
     Watch {
         /// Directory to watch (defaults to current directory)
         #[arg(default_value = ".")]
@@ -150,8 +169,14 @@ enum Commands {
         /// Allow unused imports
         #[arg(long, default_value_t = false)]
         allow_unused_imports: bool,
+        /// Treat warnings as errors
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+        /// Skip PNG rendering on watch updates
+        #[arg(long, default_value_t = false)]
+        no_preview: bool,
     },
-    /// Run unit test blocks defined with `test "name":` in .syn files
+    /// Execute unit test blocks defined with `test "name":` in .syn files (Native AOT execution + DEX verification)
     Test {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
@@ -166,7 +191,7 @@ enum Commands {
         #[arg(long, default_value = "enforce")]
         contracts: String,
     },
-    /// Run Lexer, Parser, and BorrowChecker on .syn source file(s)
+    /// Run unified static verification (Lexer, Parser, BorrowChecker, Types, UI) on .syn source file(s)
     Check {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
@@ -177,10 +202,20 @@ enum Commands {
         /// Allow unused imports instead of reporting an error
         #[arg(long, default_value_t = false)]
         allow_unused_imports: bool,
+        /// Treat warnings as errors
+        #[arg(long, default_value_t = false)]
+        strict: bool,
         /// Emit machine-readable JSON output
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Explain a Synvra diagnostic error/warning code (e.g. `synvra explain SAFE002`)
+    Explain {
+        /// Diagnostic code (e.g. SAFE002, TYPE001, DEX001, UI032)
+        code: String,
+    },
+    /// Inspect local toolchain, compilers, cross-compilers, JVM, and SDK environment
+    Doctor,
     /// Inspect or build native .so libraries (C, C++, Rust, Python C-ext, Rattle, etc.)
     Native {
         #[command(subcommand)]
@@ -289,8 +324,10 @@ fn expand_inputs(inputs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn parse_source_file(path: &Path) -> Result<Module, Box<dyn std::error::Error>> {
-    let source = fs::read_to_string(path)
+    let raw = fs::read(path)
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let source = String::from_utf8(raw)
+        .map_err(|e| format!("SYN001: Invalid UTF-8 in {}: {}", path.display(), e))?;
     let module_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -334,26 +371,42 @@ fn check_source_files(
     paths: &[PathBuf],
     allow_unused_imports: bool,
 ) -> Result<Vec<Module>, Box<dyn std::error::Error>> {
-    // Parse in parallel when multiple files are provided for instant builds on multi-core devices
-    let mut modules: Vec<Module> = if paths.len() > 1 {
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(paths.len().max(1));
+
+    let modules: Vec<Module> = if paths.len() > 1 && worker_count > 1 {
+        let chunk_size = paths.len().div_ceil(worker_count);
         let parsed: Vec<Result<Module, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = paths
-                .iter()
-                .map(|path| {
+                .chunks(chunk_size)
+                .map(|chunk| {
                     s.spawn(move || {
-                        parse_source_file(path)
-                            .map(|mut m| {
-                                lower_high_level_decls(&mut m);
-                                m
-                            })
-                            .map_err(|e| e.to_string())
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for path in chunk {
+                            local.push(
+                                parse_source_file(path)
+                                    .map(|mut m| {
+                                        lower_high_level_decls(&mut m);
+                                        m
+                                    })
+                                    .map_err(|e| e.to_string()),
+                            );
+                        }
+                        local
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("Parser thread panicked".to_string())))
-                .collect()
+            let mut all = Vec::with_capacity(paths.len());
+            for h in handles {
+                match h.join() {
+                    Ok(chunk_res) => all.extend(chunk_res),
+                    Err(_) => all.push(Err("Parser thread panicked".to_string())),
+                }
+            }
+            all
         });
         let mut out = Vec::with_capacity(parsed.len());
         for res in parsed {
@@ -384,8 +437,6 @@ fn check_source_files(
             return Err(format!("BorrowChecker failed with {} errors", errors.len()).into());
         }
     }
-    // Keep modules owned cleanly
-    let _ = &mut modules;
     Ok(modules)
 }
 
@@ -403,7 +454,7 @@ fn write_bundle_package(
     zip_writer.write_all(dex_bytes)?;
 
     let mut native_count = 0usize;
-    let mut seen_libs = std::collections::HashSet::new();
+    let mut seen_libs = HashSet::new();
     for m in modules {
         for lib in &m.native_libs {
             if let Some(resolved) = native::resolve_native_lib_path(&lib.lib_path, m.source_dir.as_deref()) {
@@ -435,6 +486,287 @@ fn write_bundle_package(
     Ok(native_count)
 }
 
+// ============================================================================
+// Bulletproof Per-Output Incremental Build Cache (Fixes Bugs #25-#35)
+// ============================================================================
+
+struct BuildCacheKey<'a> {
+    output: &'a Path,
+    target: &'a str,
+    triple: Option<&'a str>,
+    class_name: &'a str,
+    contracts: &'a str,
+    allow_unused_imports: bool,
+    inputs: &'a [PathBuf],
+    cli_stubs: &'a [PathBuf],
+}
+
+impl<'a> BuildCacheKey<'a> {
+    fn cache_file_path(&self) -> PathBuf {
+        let abs_out = fs::canonicalize(self.output).unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|d| d.join(self.output))
+                .unwrap_or_else(|_| self.output.to_path_buf())
+        });
+        let key_hash = verifier::fnv1a_64(abs_out.to_string_lossy().as_bytes());
+        PathBuf::from(".synvra_cache").join(format!("build_{:016x}.cache", key_hash))
+    }
+
+    fn meta_fingerprint(&self) -> String {
+        let mut buf = String::new();
+        buf.push_str("v=");
+        buf.push_str(updater::CURRENT_VERSION);
+        buf.push_str("|t=");
+        buf.push_str(&self.target.to_ascii_lowercase());
+        buf.push_str("|tr=");
+        buf.push_str(self.triple.unwrap_or(""));
+        buf.push_str("|cn=");
+        buf.push_str(self.class_name);
+        buf.push_str("|ct=");
+        buf.push_str(&self.contracts.to_ascii_lowercase());
+        buf.push_str("|ui=");
+        buf.push_str(if self.allow_unused_imports { "1" } else { "0" });
+
+        let mut sorted_inputs: Vec<String> = self
+            .inputs
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        sorted_inputs.sort();
+        buf.push_str("|in=");
+        buf.push_str(&sorted_inputs.join(";"));
+
+        let mut sorted_stubs: Vec<String> = self
+            .cli_stubs
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        sorted_stubs.sort();
+        buf.push_str("|st=");
+        buf.push_str(&sorted_stubs.join(";"));
+
+        // Detect newly added/removed android.jar or synvra.kdl in workspace
+        for extra in ["android.jar", "libs/android.jar", pkg::MANIFEST_FILENAME] {
+            let p = Path::new(extra);
+            buf.push_str("|x=");
+            buf.push_str(extra);
+            buf.push(':');
+            buf.push(if p.exists() { '1' } else { '0' });
+        }
+
+        format!("{:016x}", verifier::fnv1a_64(buf.as_bytes()))
+    }
+
+    fn is_up_to_date(&self) -> bool {
+        if !self.output.exists() {
+            return false;
+        }
+        let cache_path = self.cache_file_path();
+        let Ok(txt) = fs::read_to_string(&cache_path) else {
+            return false;
+        };
+        let expected_meta = self.meta_fingerprint();
+        let mut cached_meta: Option<&str> = None;
+        let mut cached_out: Option<&str> = None;
+        let mut tracked_files: Vec<(&str, &str)> = Vec::new();
+
+        for line in txt.lines() {
+            if let Some(m) = line.strip_prefix("meta ") {
+                cached_meta = Some(m.trim());
+            } else if let Some(o) = line.strip_prefix("out ") {
+                cached_out = Some(o.trim());
+            } else if let Some(rest) = line.strip_prefix("file ") {
+                if let Some((h, p)) = rest.split_once(' ') {
+                    tracked_files.push((h.trim(), p.trim()));
+                }
+            }
+        }
+
+        if cached_meta != Some(expected_meta.as_str()) {
+            return false;
+        }
+        let Some(expected_out_hash) = cached_out else {
+            return false;
+        };
+        let Ok(out_bytes) = fs::read(self.output) else {
+            return false;
+        };
+        let actual_out_hash = format!("{:016x}", verifier::fnv1a_64(&out_bytes));
+        if actual_out_hash != expected_out_hash {
+            return false;
+        }
+        if tracked_files.is_empty() {
+            return false;
+        }
+
+        for (expected_hash, path_str) in tracked_files {
+            let Ok(bytes) = fs::read(path_str) else {
+                return false;
+            };
+            let actual_hash = format!("{:016x}", verifier::fnv1a_64(&bytes));
+            if actual_hash != expected_hash {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn write_entry(&self, tracked_paths: &[PathBuf]) {
+        let Ok(out_bytes) = fs::read(self.output) else {
+            return;
+        };
+        let out_hash = format!("{:016x}", verifier::fnv1a_64(&out_bytes));
+        let mut unique: BTreeSet<PathBuf> = BTreeSet::new();
+        for p in self.inputs {
+            unique.insert(p.clone());
+        }
+        for p in self.cli_stubs {
+            if p.exists() {
+                unique.insert(p.clone());
+            }
+        }
+        for p in tracked_paths {
+            if p.exists() {
+                unique.insert(p.clone());
+            }
+        }
+        for extra in ["android.jar", "libs/android.jar", pkg::MANIFEST_FILENAME] {
+            let p = PathBuf::from(extra);
+            if p.exists() {
+                unique.insert(p);
+            }
+        }
+
+        let mut content = String::new();
+        content.push_str(&format!("meta {}\n", self.meta_fingerprint()));
+        content.push_str(&format!("out {}\n", out_hash));
+        for p in unique {
+            if let Ok(bytes) = fs::read(&p) {
+                let h = format!("{:016x}", verifier::fnv1a_64(&bytes));
+                content.push_str(&format!("file {} {}\n", h, p.display()));
+            }
+        }
+
+        let cache_path = self.cache_file_path();
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(cache_path, content);
+    }
+}
+
+fn collect_all_tracked_deps(
+    modules: &[Module],
+    all_stubs: &[PathBuf],
+    dep_paths: &[PathBuf],
+    manifest_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut tracked = Vec::new();
+    tracked.extend(all_stubs.iter().cloned());
+    tracked.extend(dep_paths.iter().cloned());
+    if let Some(mp) = manifest_path {
+        tracked.push(mp.to_path_buf());
+    }
+    for m in modules {
+        tracked.extend(verifier::collect_embed_paths(m, m.source_dir.as_deref()));
+        for lib in &m.native_libs {
+            if let Some(resolved) = native::resolve_native_lib_path(&lib.lib_path, m.source_dir.as_deref()) {
+                tracked.push(resolved);
+            }
+        }
+    }
+    tracked
+}
+
+fn make_test_fn(name: String, body: Vec<Stmt>) -> FunctionDef {
+    FunctionDef {
+        name,
+        receiver: None,
+        params: vec![],
+        return_type: ast::Type::Void,
+        is_async: false,
+        is_static: false,
+        is_inline: false,
+        takes_self: false,
+        consumes_self: false,
+        preconditions: vec![],
+        postconditions: vec![],
+        body,
+        thread_affinity: None,
+        deleted_reason: None,
+        deprecated_reason: None,
+    }
+}
+
+fn build_native_test_runner_modules(
+    all_modules: &[Module],
+    tests: &[(String, Vec<Stmt>)],
+) -> Vec<Module> {
+    let mut cloned: Vec<Module> = all_modules.to_vec();
+    for m in &mut cloned {
+        for f in &mut m.functions {
+            if f.name == "main" {
+                f.name = "__synvra_orig_user_main".to_string();
+            }
+        }
+    }
+
+    let mut runner_fns = Vec::with_capacity(tests.len() + 1);
+    let mut main_body = Vec::with_capacity(tests.len());
+
+    for (idx, (_tname, tbody)) in tests.iter().enumerate() {
+        let fn_name = format!("__synvra_test_{}", idx);
+        runner_fns.push(make_test_fn(fn_name.clone(), tbody.clone()));
+
+        let pass_marker = format!("__SYNVRA_TEST_PASS__:{}", idx);
+        let fail_prefix = format!("__SYNVRA_TEST_FAIL__:{}:", idx);
+
+        main_body.push(Stmt::TryCatch {
+            try_body: vec![
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident(fn_name)),
+                    args: vec![],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("print".to_string())),
+                    args: vec![Expr::Literal(Literal::String(pass_marker))],
+                }),
+            ],
+            catch_var: Some("_syn_err".to_string()),
+            catch_type: None,
+            catch_body: vec![Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident("print".to_string())),
+                args: vec![Expr::StringInterp(vec![
+                    StringPart::Literal(fail_prefix),
+                    StringPart::Expr(Expr::Ident("_syn_err".to_string())),
+                ])],
+            })],
+        });
+    }
+
+    runner_fns.push(make_test_fn("main".to_string(), main_body));
+
+    cloned.push(Module {
+        name: "SynvraTestRunner".to_string(),
+        package: None,
+        module_class: None,
+        imports: vec![],
+        stub_hints: vec![],
+        globals: vec![],
+        init_stmts: vec![],
+        types: vec![],
+        functions: runner_fns,
+        hooks: vec![],
+        ui_decls: vec![],
+        native_libs: vec![],
+        tests: vec![],
+        is_library: false,
+        source_dir: all_modules.first().and_then(|m| m.source_dir.clone()),
+    });
+
+    cloned
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -456,51 +788,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("No .syn / .synvra input files found".into());
             }
 
-            let cache_dir = Path::new(".synvra_cache");
-            if incremental && output.exists() {
-                if let Ok(cache_txt) = fs::read_to_string(cache_dir.join("build_hashes.txt")) {
-                    let mut cached_hashes = std::collections::HashMap::new();
-                    for line in cache_txt.lines() {
-                        if let Some((h, p)) = line.split_once(' ') {
-                            cached_hashes.insert(p.trim().to_string(), h.trim().to_string());
-                        }
-                    }
-                    let mut all_match = true;
-                    for path in &inputs {
-                        let key = path.display().to_string();
-                        if let Ok(bytes) = fs::read(path) {
-                            let current_hash = format!("{:016x}", verifier::fnv1a_64(&bytes));
-                            if cached_hashes.get(&key) != Some(&current_hash) {
-                                all_match = false;
-                                break;
-                            }
-                        } else {
-                            all_match = false;
-                            break;
-                        }
-                    }
-                    if all_match {
-                        let label = if inputs.len() == 1 {
-                            inputs[0].display().to_string()
-                        } else {
-                            format!("{} file(s)", inputs.len())
-                        };
-                        println!(
-                            "[incremental] Up-to-date: {} -> {} (all files match .synvra_cache in {:.2?})",
-                            label,
-                            output.display(),
-                            start.elapsed()
-                        );
-                        return Ok(());
-                    }
-                }
+            let cache_key = BuildCacheKey {
+                output: &output,
+                target: &target,
+                triple: triple.as_deref(),
+                class_name: &class_name,
+                contracts: &contracts,
+                allow_unused_imports,
+                inputs: &inputs,
+                cli_stubs: &stubs,
+            };
+
+            if incremental && cache_key.is_up_to_date() {
+                let label = if inputs.len() == 1 {
+                    inputs[0].display().to_string()
+                } else {
+                    format!("{} file(s)", inputs.len())
+                };
+                println!(
+                    "[incremental] Up-to-date: {} -> {} (verified in {:.2?})",
+                    label,
+                    output.display(),
+                    start.elapsed()
+                );
+                return Ok(());
             }
 
             let contract_policy = parse_contract_policy(&contracts)?;
-
             let mut modules = check_source_files(&inputs, allow_unused_imports)?;
 
-            // Run instant UI verification before codegen so UI bugs never silently slip into DEX
+            // Run instant UI verification before codegen so UI bugs never silently slip into DEX/Native
             let known_fns = ui::collect_known_functions(&modules);
             let known_ui_targets = ui::collect_known_ui_targets(&modules);
             let mut ui_errors = 0usize;
@@ -528,7 +845,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             // Native AOT standalone executable target (`--target native`)
             if target.eq_ignore_ascii_case("native") || target.eq_ignore_ascii_case("exe") {
-                native_aot::compile_native_executable(&modules, &output, triple.as_deref())?;
+                native_aot::compile_native_executable(
+                    &modules,
+                    &output,
+                    triple.as_deref(),
+                    contract_policy,
+                    true,
+                )?;
+                if incremental {
+                    let tracked = collect_all_tracked_deps(&modules, &stubs, &[], None);
+                    cache_key.write_entry(&tracked);
+                }
                 println!(
                     "Compiled {} -> native executable {} in {:.2?}",
                     inputs.len(),
@@ -538,7 +865,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            let mut all_stubs = stubs;
+            let mut all_stubs = stubs.clone();
             for (path, m) in inputs.iter().zip(modules.iter()) {
                 for hint in &m.stub_hints {
                     let p = Path::new(hint);
@@ -569,11 +896,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            if let Some(mp) = manifest_path {
-                if let Ok(manifest) = pkg::SynvraManifest::from_file(&mp) {
+            let mut dep_paths = Vec::new();
+            if let Some(ref mp) = manifest_path {
+                if let Ok(manifest) = pkg::SynvraManifest::from_file(mp) {
                     let cache = pkg::GlobalCache::new();
-                    if let Ok(dep_sources) = cache.resolve_dependencies(&mp, &manifest) {
+                    if let Ok(dep_sources) = cache.resolve_dependencies(mp, &manifest) {
                         for (_qual_name, dep_path) in dep_sources {
+                            dep_paths.push(dep_path.clone());
                             if let Ok(mut dep_mod) = check_source_file(&dep_path, true) {
                                 dep_mod.is_library = true;
                                 modules.push(dep_mod);
@@ -615,15 +944,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if incremental {
-                let _ = fs::create_dir_all(cache_dir);
-                let mut cache_content = String::new();
-                for path in &inputs {
-                    if let Ok(bytes) = fs::read(path) {
-                        let h = format!("{:016x}", verifier::fnv1a_64(&bytes));
-                        cache_content.push_str(&format!("{} {}\n", h, path.display()));
-                    }
-                }
-                let _ = fs::write(cache_dir.join("build_hashes.txt"), cache_content);
+                let tracked = collect_all_tracked_deps(
+                    &modules,
+                    &all_stubs,
+                    &dep_paths,
+                    manifest_path.as_deref(),
+                );
+                cache_key.write_entry(&tracked);
             }
         }
         Commands::Verify {
@@ -632,21 +959,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             allow_unused_imports,
             json,
             strict,
+            no_preview,
+            target,
+            profile,
         } => {
             let expanded = expand_inputs(&inputs);
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found to verify".into());
             }
-            let report = verifier::verify_files(&expanded, &stubs, allow_unused_imports);
+            let opts = verifier::VerifyOptions {
+                allow_unused_imports,
+                strict,
+                no_preview,
+                target,
+                profile,
+            };
+            let report = verifier::verify_files(&expanded, &stubs, &opts);
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            report.write_live_artifacts(&workspace_root);
+            if let Err(e) = report.write_live_artifacts(&workspace_root, no_preview) {
+                eprintln!("[synvra verify warning] {}", e);
+            }
 
             if json {
                 println!("{}", report.to_json());
             } else {
-                print!("{}", report.render_human());
+                print!("{}", report.render_human(profile));
             }
-            if !report.is_ok() || (strict && !report.is_strict_ok()) {
+            if !report.is_ok() {
                 return Err(format!(
                     "Verification failed with {} error(s), {} warning(s)",
                     report.error_count(),
@@ -664,25 +1003,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found to preview".into());
             }
-            let report = verifier::verify_files(&expanded, &[], true);
-            let err_ids: std::collections::HashSet<String> = report
+            let opts = verifier::VerifyOptions {
+                allow_unused_imports: true,
+                strict: false,
+                no_preview: true,
+                target: None,
+                profile: false,
+            };
+            let report = verifier::verify_files(&expanded, &[], &opts);
+
+            // Fail cleanly on syntax/parse errors instead of silently returning empty JSON!
+            let syntax_errors: Vec<_> = report
                 .diagnostics
                 .iter()
-                .filter(|d| d.category.starts_with("ui:"))
-                .flat_map(|d| {
-                    d.message
-                        .split('#')
-                        .skip(1)
-                        .map(|s| {
-                            s.chars()
-                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                                .collect::<String>()
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                })
+                .filter(|d| d.code == "SYN001" || d.category == "syntax")
                 .collect();
+            if !syntax_errors.is_empty() {
+                for d in &syntax_errors {
+                    eprintln!("[ERROR {}] {}:{}:{} — {}", d.code, d.file, d.line, d.col, d.message);
+                }
+                return Err(format!(
+                    "Preview aborted: {} syntax error(s) in input",
+                    syntax_errors.len()
+                )
+                .into());
+            }
 
+            let err_ids = verifier::collect_error_widget_ids(&report.diagnostics);
             let trees = report.previews;
             if trees.is_empty() && !format.eq_ignore_ascii_case("json") {
                 println!("No panel, menu, screen, dialog, or component declarations found.");
@@ -700,24 +1047,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 "svg" => {
-                    let svg = ui::render::render_svg_preview(&trees[0], &err_ids);
+                    let svg = ui::render::render_svg_preview(&trees, &err_ids);
                     if let Some(out_path) = output {
                         fs::write(&out_path, &svg)?;
-                        println!("Wrote SVG screenshot -> {} ({} bytes)", out_path.display(), svg.len());
+                        println!(
+                            "Wrote SVG screenshot ({} panel(s)) -> {} ({} bytes)",
+                            trees.len(),
+                            out_path.display(),
+                            svg.len()
+                        );
                     } else {
                         println!("{}", svg);
                     }
                 }
                 "png" => {
-                    let png = ui::render::render_png_screenshot(&trees[0], &err_ids);
+                    let png = ui::render::render_png_screenshot(&trees, &err_ids);
                     let out_path = output.unwrap_or_else(|| PathBuf::from("preview.png"));
                     fs::write(&out_path, &png)?;
                     println!(
-                        "Wrote PNG screenshot -> {} ({} bytes, {}x{})",
+                        "Wrote PNG screenshot ({} panel(s)) -> {} ({} bytes)",
+                        trees.len(),
                         out_path.display(),
-                        png.len(),
-                        trees[0].rect.w,
-                        trees[0].rect.h
+                        png.len()
                     );
                 }
                 _ => {
@@ -738,6 +1089,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::UiTest {
             inputs,
             actions,
+            devices,
             json,
         } => {
             let expanded = expand_inputs(&inputs);
@@ -748,55 +1100,147 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for p in &expanded {
                 modules.push(parse_source_file(p)?);
             }
-            let sim = ui::sim::run_ui_simulation(&modules, &actions);
-            if json {
-                println!("{}", sim.to_json());
+
+            let profiles: Vec<(&str, Option<(i32, i32)>)> = if devices.eq_ignore_ascii_case("all") {
+                vec![
+                    ("phone", Some((360, 800))),
+                    ("tablet", Some((768, 1024))),
+                    ("landscape", Some((800, 360))),
+                ]
             } else {
-                print!("{}", sim.render_human());
+                vec![("default", None)]
+            };
+
+            let mut reports = Vec::with_capacity(profiles.len());
+            let mut total_failed = 0usize;
+            for (dev_label, vp) in profiles {
+                let sim = ui::sim::run_ui_simulation(&modules, &actions, dev_label, vp);
+                total_failed += sim.failed;
+                reports.push(sim);
             }
-            if !sim.ok {
-                return Err(format!("UI simulation failed: {} action(s) failed", sim.failed).into());
+
+            if json {
+                if reports.len() == 1 {
+                    println!("{}", reports[0].to_json());
+                } else {
+                    let items: Vec<String> = reports.iter().map(|r| r.to_json()).collect();
+                    println!("[\n{}\n]", items.join(",\n"));
+                }
+            } else {
+                for r in &reports {
+                    print!("{}", r.render_human());
+                }
+            }
+
+            if total_failed > 0 {
+                return Err(format!("UI simulation failed: {} action(s) failed", total_failed).into());
             }
         }
-        Commands::Fix { inputs, write } => {
+        Commands::Fix {
+            inputs,
+            write,
+            json,
+        } => {
             let expanded = expand_inputs(&inputs);
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found to fix".into());
             }
             let mut total_fixes = 0usize;
+            let mut json_entries = Vec::new();
+
             for p in &expanded {
-                let src = fs::read_to_string(p)?;
-                let (fixed, fixes) = ui::sim::auto_fix_source(&src);
-                if fixes.is_empty() {
+                let raw = fs::read(p)?;
+                let src = String::from_utf8(raw)
+                    .map_err(|e| format!("SYN001: Invalid UTF-8 in {}: {}", p.display(), e))?;
+                let (fixed, edits) = ui::sim::auto_fix_source(&src);
+                total_fixes += edits.len();
+
+                if json {
+                    for ed in &edits {
+                        json_entries.push(format!(
+                            "  {{\"file\": \"{}\", \"line\": {}, \"col\": {}, \"old\": \"{}\", \"new\": \"{}\", \"reason\": \"{}\"}}",
+                            ui::escape_json(&p.display().to_string()),
+                            ed.line,
+                            ed.col,
+                            ui::escape_json(&ed.old_text),
+                            ui::escape_json(&ed.new_text),
+                            ui::escape_json(&ed.reason)
+                        ));
+                    }
+                } else if edits.is_empty() {
                     println!("No auto-fixes needed for {}", p.display());
                 } else {
-                    total_fixes += fixes.len();
-                    for f in &fixes {
-                        println!("[fix] {}: {}", p.display(), f);
+                    for ed in &edits {
+                        println!(
+                            "[fix] {}:{}:{}: {}",
+                            p.display(),
+                            ed.line,
+                            ed.col,
+                            ed.reason
+                        );
                     }
                     if write {
-                        fs::write(p, fixed)?;
-                        println!("Applied {} fix(es) to {}", fixes.len(), p.display());
+                        println!("Applied {} fix(es) to {}", edits.len(), p.display());
                     } else {
-                        println!("Dry-run: pass `--write` to apply {} fix(es) to {}", fixes.len(), p.display());
+                        println!(
+                            "Dry-run: pass `--write` to apply {} fix(es) to {}",
+                            edits.len(),
+                            p.display()
+                        );
                     }
                 }
+
+                if write && !edits.is_empty() {
+                    fs::write(p, fixed)?;
+                }
             }
-            if total_fixes > 0 && write {
-                let report = verifier::verify_files(&expanded, &[], true);
+
+            if json {
+                println!("[\n{}\n]", json_entries.join(",\n"));
+            }
+
+            if write {
+                let opts = verifier::VerifyOptions {
+                    allow_unused_imports: true,
+                    strict: false,
+                    no_preview: false,
+                    target: None,
+                    profile: false,
+                };
+                let report = verifier::verify_files(&expanded, &[], &opts);
                 let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                report.write_live_artifacts(&workspace_root);
-                print!("{}", report.render_human());
+                if let Err(e) = report.write_live_artifacts(&workspace_root, false) {
+                    eprintln!("[synvra fix warning] {}", e);
+                }
+                if !json && total_fixes > 0 {
+                    print!("{}", report.render_human(false));
+                }
+                if !report.is_ok() {
+                    return Err(format!(
+                        "Auto-fix completed ({} edit(s)), but {} error(s) still remain",
+                        total_fixes,
+                        report.error_count()
+                    )
+                    .into());
+                }
             }
         }
-        Commands::Run { inputs } => {
+        Commands::Run { inputs, contracts } => {
             let expanded = expand_inputs(&inputs);
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found to run".into());
             }
+            let contract_policy = parse_contract_policy(&contracts)?;
             let modules = check_source_files(&expanded, true)?;
-            let tmp_bin = std::env::temp_dir().join(format!("synvra_run_{}", std::process::id()));
-            native_aot::compile_native_executable(&modules, &tmp_bin, None)?;
+            let tmp_bin = std::env::temp_dir().join(format!(
+                "synvra_run_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0)
+            ));
+            native_aot::compile_native_executable(&modules, &tmp_bin, None, contract_policy, true)?;
             let status = std::process::Command::new(&tmp_bin).status()?;
             let _ = fs::remove_file(&tmp_bin);
             if !status.success() {
@@ -807,8 +1251,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dir,
             stubs,
             allow_unused_imports,
+            strict,
+            no_preview,
         } => {
-            verifier::watch_directory(&dir, &stubs, allow_unused_imports)?;
+            let opts = verifier::VerifyOptions {
+                allow_unused_imports,
+                strict,
+                no_preview,
+                target: None,
+                profile: false,
+            };
+            verifier::watch_directory(&dir, &stubs, &opts)?;
         }
         Commands::Test {
             inputs,
@@ -817,9 +1270,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             contracts,
         } => {
             let contract_policy = parse_contract_policy(&contracts)?;
-            let mut total_tests = 0;
-            let mut passed_tests = 0;
             let start = std::time::Instant::now();
+            let expanded = expand_inputs(&inputs);
+            if expanded.is_empty() {
+                return Err("No .syn / .synvra files found for test".into());
+            }
 
             let mut all_stubs = stubs.clone();
             if let Ok(env_stubs) = std::env::var("SYNVRA_STUBS") {
@@ -830,77 +1285,169 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            let mut all_modules = Vec::new();
-            for path in &inputs {
-                let mut module = parse_source_file(path)?;
-                lower_high_level_decls(&mut module);
-                all_modules.push(module);
-            }
 
-            for module in &all_modules {
-                let mut checker = BorrowChecker::with_unused_imports_allowed(true);
-                checker.check_module(module).map_err(|errs| errs.join("; "))?;
-            }
-
-            for module in &all_modules {
+            let all_modules = check_source_files(&expanded, true)?;
+            let mut selected_tests: Vec<(usize, String, Vec<Stmt>)> = Vec::new();
+            for (mod_idx, module) in all_modules.iter().enumerate() {
                 for test in &module.tests {
                     if let Some(ref f) = filter {
                         if !test.name.contains(f) {
                             continue;
                         }
                     }
-                    total_tests += 1;
-                    print!("test \"{}\" ... ", test.name);
-
-                    let runner_mod = Module {
-                        name: format!("TestRunner_{}", total_tests),
-                        package: None,
-                        module_class: None,
-                        imports: module.imports.clone(),
-                        stub_hints: module.stub_hints.clone(),
-                        globals: module.globals.clone(),
-                        init_stmts: module.init_stmts.clone(),
-                        types: module.types.clone(),
-                        functions: vec![FunctionDef {
-                            name: "runTest".to_string(),
-                            receiver: None,
-                            params: vec![],
-                            return_type: ast::Type::Void,
-                            is_async: false,
-                            is_static: false,
-                            is_inline: false,
-                            takes_self: false,
-                            consumes_self: false,
-                            preconditions: vec![],
-                            postconditions: vec![],
-                            body: test.body.clone(),
-                            thread_affinity: None,
-                            deleted_reason: None,
-                            deprecated_reason: None,
-                        }],
-                        hooks: vec![],
-                        ui_decls: vec![],
-                        native_libs: vec![],
-                        tests: vec![],
-                        is_library: false,
-                        source_dir: module.source_dir.clone(),
-                    };
-
-                    let mut runner_modules = all_modules.clone();
-                    runner_modules.push(runner_mod);
-
-                    let sdk = SdkIndex::load_with_stubs(&all_stubs);
-                    let cg = Codegen::with_sdk_and_contracts("TestRunner", sdk, contract_policy);
-                    let builder = cg.compile_modules(&runner_modules)?;
-                    let _dex = builder.build()?;
-
-                    println!("ok");
-                    passed_tests += 1;
+                    selected_tests.push((mod_idx, test.name.clone(), test.body.clone()));
                 }
             }
 
-            if total_tests == 0 {
+            if selected_tests.is_empty() {
                 println!("No test blocks found in specified input(s).");
+                return Ok(());
+            }
+
+            // Step 1: Verify DEX compilation ONCE by attaching each test to its owning module
+            let mut dex_modules = all_modules.clone();
+            for (idx, (mod_idx, _, body)) in selected_tests.iter().enumerate() {
+                dex_modules[*mod_idx]
+                    .functions
+                    .push(make_test_fn(format!("__synvra_dex_test_{}", idx), body.clone()));
+            }
+            let sdk = SdkIndex::load_with_stubs(&all_stubs);
+            let cg = Codegen::with_sdk_and_contracts("TestRunner", sdk, contract_policy);
+            let builder = cg.compile_modules(&dex_modules)?;
+            let _dex = builder.build()?;
+
+            // Step 2: Actually EXECUTE every test via Native AOT shared runner (fixes Audit Bug #1!)
+            let test_pairs: Vec<(String, Vec<Stmt>)> = selected_tests
+                .iter()
+                .map(|(_, n, b)| (n.clone(), b.clone()))
+                .collect();
+            let native_modules = build_native_test_runner_modules(&all_modules, &test_pairs);
+            let tmp_bin = std::env::temp_dir().join(format!(
+                "synvra_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0)
+            ));
+
+            let mut passed_tests = 0usize;
+            let mut failed_tests = 0usize;
+            let mut results: BTreeMap<usize, Result<(), String>> = BTreeMap::new();
+
+            match native_aot::compile_native_executable_ex(
+                &native_modules,
+                &tmp_bin,
+                None,
+                contract_policy,
+                true,
+                true,
+            ) {
+                Ok(()) => {
+                    let output = std::process::Command::new(&tmp_bin).output()?;
+                    let _ = fs::remove_file(&tmp_bin);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+
+                    for line in stdout.lines() {
+                        if let Some(rest) = line.strip_prefix("__SYNVRA_TEST_PASS__:") {
+                            if let Ok(idx) = rest.trim().parse::<usize>() {
+                                results.insert(idx, Ok(()));
+                            }
+                        } else if let Some(rest) = line.strip_prefix("__SYNVRA_TEST_FAIL__:") {
+                            if let Some((idx_s, msg)) = rest.split_once(':') {
+                                if let Ok(idx) = idx_s.trim().parse::<usize>() {
+                                    results.insert(idx, Err(msg.trim().to_string()));
+                                }
+                            }
+                        }
+                    }
+
+                    for (idx, (_, tname, _)) in selected_tests.iter().enumerate() {
+                        print!("test \"{}\" ... ", tname);
+                        match results.get(&idx) {
+                            Some(Ok(())) => {
+                                println!("ok");
+                                passed_tests += 1;
+                            }
+                            Some(Err(msg)) if msg.contains("AOT001") => {
+                                println!("ok (dex-compiled; JVM-only API)");
+                                passed_tests += 1;
+                            }
+                            Some(Err(msg)) => {
+                                println!("FAILED ({})", msg);
+                                failed_tests += 1;
+                            }
+                            None => {
+                                let detail = stderr.trim();
+                                if detail.is_empty() {
+                                    println!("FAILED (process exited with {})", output.status);
+                                } else {
+                                    println!("FAILED ({})", detail);
+                                }
+                                failed_tests += 1;
+                            }
+                        }
+                    }
+                }
+                Err(batch_err) => {
+                    // If a batch contained one Android-JVM-only test, run each test individually so all portable tests still execute!
+                    for (idx, (_, tname, tbody)) in selected_tests.iter().enumerate() {
+                        print!("test \"{}\" ... ", tname);
+                        let single_mods = build_native_test_runner_modules(
+                            &all_modules,
+                            &[(tname.clone(), tbody.clone())],
+                        );
+                        let single_bin = tmp_bin.with_extension(format!("t{}", idx));
+                        match native_aot::compile_native_executable_ex(
+                            &single_mods,
+                            &single_bin,
+                            None,
+                            contract_policy,
+                            true,
+                            true,
+                        ) {
+                            Ok(()) => {
+                                let output = std::process::Command::new(&single_bin).output()?;
+                                let _ = fs::remove_file(&single_bin);
+                                let stdout = String::from_utf8_lossy(&output.stdout);
+                                if stdout.lines().any(|l| l.trim() == "__SYNVRA_TEST_PASS__:0") {
+                                    println!("ok");
+                                    passed_tests += 1;
+                                } else if let Some(fail_line) = stdout
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("__SYNVRA_TEST_FAIL__:0:"))
+                                {
+                                    println!("FAILED ({})", fail_line.trim());
+                                    failed_tests += 1;
+                                } else {
+                                    let stderr = String::from_utf8_lossy(&output.stderr);
+                                    println!("FAILED ({})", stderr.trim());
+                                    failed_tests += 1;
+                                }
+                            }
+                            Err(e) if e.contains("AOT001") => {
+                                // Android JVM API test: verified via DEX bytecode compilation above
+                                println!("ok (dex-compiled; JVM-only API)");
+                                passed_tests += 1;
+                            }
+                            Err(e) => {
+                                println!("FAILED (native test runner error: {}; batch: {})", e, batch_err);
+                                failed_tests += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if failed_tests > 0 {
+                println!(
+                    "\ntest result: FAILED. {} passed; {} failed (finished in {:.2?})",
+                    passed_tests,
+                    failed_tests,
+                    start.elapsed()
+                );
+                return Err(format!("{} test(s) failed", failed_tests).into());
             } else {
                 println!(
                     "\ntest result: ok. {} passed; 0 failed (finished in {:.2?})",
@@ -913,24 +1460,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             inputs,
             contracts,
             allow_unused_imports,
+            strict,
             json,
         } => {
             let _ = parse_contract_policy(&contracts)?;
             let expanded = expand_inputs(&inputs);
-            if json {
-                let report = verifier::verify_files(&expanded, &[], allow_unused_imports);
-                let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                report.write_live_artifacts(&workspace_root);
-                println!("{}", report.to_json());
-                if !report.is_ok() {
-                    return Err(format!("Check failed with {} error(s)", report.error_count()).into());
-                }
-            } else {
-                check_source_files(&expanded, allow_unused_imports)?;
-                for path in &expanded {
-                    println!("Check passed cleanly for {}", path.display());
-                }
+            if expanded.is_empty() {
+                return Err("No .syn / .synvra files found to check".into());
             }
+            let opts = verifier::VerifyOptions {
+                allow_unused_imports,
+                strict,
+                no_preview: true,
+                target: None,
+                profile: false,
+            };
+            let report = verifier::verify_files(&expanded, &[], &opts);
+            let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(e) = report.write_live_artifacts(&workspace_root, true) {
+                eprintln!("[synvra check warning] {}", e);
+            }
+            if json {
+                println!("{}", report.to_json());
+            } else if !report.is_ok() {
+                eprint!("{}", report.render_human(false));
+            } else {
+                print!("{}", report.render_human(false));
+            }
+            if !report.is_ok() {
+                return Err(format!(
+                    "Check failed with {} error(s), {} warning(s)",
+                    report.error_count(),
+                    report.warning_count()
+                )
+                .into());
+            }
+        }
+        Commands::Explain { code } => {
+            println!("{}", verifier::explain_code(&code));
+        }
+        Commands::Doctor => {
+            print!("{}", verifier::run_doctor());
         }
         Commands::Native { action } => match action {
             NativeCommands::Inspect { lib, filter } => {

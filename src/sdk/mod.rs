@@ -352,8 +352,25 @@ C android/graphics/PointF : java/lang/Object
   M + <init> (Landroid/graphics/PointF;)V
   M + set (FF)V
 C android/graphics/Matrix : java/lang/Object
+  F S+ MSCALE_X I
+  F S+ MSKEW_X I
+  F S+ MTRANS_X I
+  F S+ MSKEW_Y I
+  F S+ MSCALE_Y I
+  F S+ MTRANS_Y I
+  F S+ MPERSP_0 I
+  F S+ MPERSP_1 I
+  F S+ MPERSP_2 I
   M + <init> ()V
+  M + <init> (Landroid/graphics/Matrix;)V
   M + reset ()V
+  M + set (Landroid/graphics/Matrix;)V
+  M + getValues ([F)V
+  M + setValues ([F)V
+  M + isIdentity ()Z
+  M + preConcat (Landroid/graphics/Matrix;)Z
+  M + postConcat (Landroid/graphics/Matrix;)Z
+  M + invert (Landroid/graphics/Matrix;)Z
   M + setTranslate (FF)V
   M + setScale (FF)V
   M + setScale (FFFF)V
@@ -482,6 +499,9 @@ C android/graphics/Canvas : java/lang/Object
   M + saveLayerAlpha (Landroid/graphics/RectF;I)I
   M + restore ()V
   M + restoreToCount (I)V
+  M + getMatrix (Landroid/graphics/Matrix;)V
+  M + getMatrix ()Landroid/graphics/Matrix;
+  M + concat (Landroid/graphics/Matrix;)V
   M + translate (FF)V
   M + scale (FF)V
   M + scale (FFFF)V
