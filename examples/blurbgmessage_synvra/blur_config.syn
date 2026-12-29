@@ -1,0 +1,57 @@
+module BlurConfig alias com.swaga.blurbgmessage
+
+# 1. Strongly typed Enum presets
+enum BlurPreset:
+    Subtle,
+    Balanced,
+    Intense
+
+# 2. Unboxed Value Struct for zero-heap primitive wrapping
+value struct AlphaLevel:
+    raw: i32
+
+const MIN_ALPHA: i32 = 10
+const MAX_ALPHA: i32 = 100
+
+volatile enabled: bool = true
+volatile transparency: i32 = 50
+volatile border: bool = true
+
+inline sync fn clampTransparency(value: i32) -> i32:
+    return value < 10 ? 10 : (value > 100 ? 100 : value)
+
+sync fn setEnabled(value: bool) -> void:
+    enabled = value
+
+sync fn isEnabled() -> bool = enabled
+
+# 3. Contract Assertions & Postconditions
+sync fn setTransparency(value: i32) -> void:
+    val clamped = clampTransparency(value)
+    assert clamped >= MIN_ALPHA and clamped <= MAX_ALPHA, "transparency must remain within [10, 100]"
+    transparency = clamped
+
+sync fn getTransparency() -> i32:
+    post ret: ret >= MIN_ALPHA and ret <= MAX_ALPHA, "transparency out of bounds"
+    return transparency
+
+sync fn setBorder(value: bool) -> void:
+    border = value
+
+sync fn isBorder() -> bool = border
+
+# 4. Zero-Exception Error Handling with !Type and error.Name
+sync fn validateTransparency(val: i32) -> !i32:
+    if val < MIN_ALPHA or val > MAX_ALPHA:
+        return error.TransparencyOutOfBounds
+    return val
+
+# 5. Built-in Test Blocks
+test "transparency presets and value struct":
+    assert BlurPreset.Subtle == 0
+    assert BlurPreset.Balanced == 1
+    assert BlurPreset.Intense == 2
+    val alpha = AlphaLevel(50)
+    assert alpha.raw == 50
+    val checked = validateTransparency(50)
+    assert checked == 50

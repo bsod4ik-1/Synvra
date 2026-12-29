@@ -1,0 +1,8 @@
+struct Buffer:
+    id: i32
+    size: i32
+
+fn test_invalid_borrow():
+    a = Buffer(1, 100)
+    b = a
+    c = a

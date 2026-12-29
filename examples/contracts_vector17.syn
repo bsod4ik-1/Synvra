@@ -1,0 +1,93 @@
+from android.util import Log
+
+@hook("DemoCalc", "transform", "(I)I", 100)
+sync fn hook_high(param: MethodHookParam):
+    pre param != null, "hook_high param cannot be null"
+    pre param.args != null && param.args.length >= 1, "hook_high needs arg0"
+    v = param.arg(0) as i32
+    param.setArg(0, v + 5)
+    downstream = param.proceed() as i32
+    param.setResult(downstream * 2)
+
+@hook("DemoCalc", "transform", "(I)I", 10)
+sync fn hook_low(param: MethodHookParam):
+    pre param != null, "hook_low param cannot be null"
+    v = param.arg(0) as i32
+    param.setResult(v + 3)
+
+@hook("DemoHostTarget", "triple", "(I)I", 100)
+sync fn hook_passthrough(param: MethodHookParam):
+    pre param != null, "passthrough param cannot be null"
+    v = param.arg(0) as i32
+    param.setArg(0, v + 1)
+    orig = param.proceed() as i32
+    param.setResult(orig + 100)
+
+sync fn bounded_step(x: i32, limit: i32) -> i32:
+    pre x >= 0, "x must be non-negative"
+    pre limit > 0, "limit must be positive"
+    post r: r >= 0, "result cannot be negative"
+    assert x <= 1000, "x exceeds safe cap"
+    if limit <= 0:
+        return 0
+    return (x + 7) % limit
+
+sync fn check_dependent_pre(arr: [i32]) -> i32:
+    pre arr != null, "arr must not be null"
+    pre arr.length > 0, "arr must not be empty"
+    if arr == null || arr.length == 0:
+        return -1
+    return arr[0]
+
+sync fn safe_array_ops() -> i32:
+    nums = [10, 20, 30, 40]
+    nums[1] = 25
+    total = 0
+    for i in 0..nums.length:
+        if i == 0:
+            continue
+        if i == 3:
+            break
+        total = total + nums[i]
+    # total = nums[1] + nums[2] = 25 + 30 = 55
+    bits = ((5 << 2) + 3) % 7
+    # bits = 23 % 7 = 2; neg = -2; flag = !false && (true || false)
+    neg = -bits
+    flag = !false && (true || false)
+    if flag:
+        return total + bits + neg
+    return total
+
+sync fn run_contract_probes() -> String:
+    caught_tag = "none"
+    try:
+        r = bounded_step(-5, 10)
+        caught_tag = "ok=" + r
+    catch e as AssertionError:
+        caught_tag = "caught_assertion"
+
+    dep_tag = "none"
+    try:
+        d = check_dependent_pre(null)
+        dep_tag = "ok=" + d
+    catch e as AssertionError:
+        dep_tag = "caught_dep"
+
+    return caught_tag + "|" + dep_tag
+
+sync fn main():
+    SynvraBridge.installHooks()
+    hook_cnt = SynvraBridge.getHookCount()
+
+    chain_res = SynvraBridge.dispatchHook("DemoCalc", "transform", null, [10]) as i32
+    arr_res = safe_array_ops()
+    ok_step = bounded_step(15, 10)
+    ok_dep = check_dependent_pre([77, 88])
+    probes = run_contract_probes()
+
+    unsealed = SynvraBridge.unsealHiddenApi()
+    vm_rt = SynvraBridge.callMethod("dalvik.system.VMRuntime", "getRuntime", [])
+    vm_ver = SynvraBridge.callMethod(vm_rt, "vmVersion", [])
+
+    Log.i("SYNVRA_V17", "Vector+Contracts probe complete")
+    print("CONTRACTS_VECTOR17 hooks=" + hook_cnt + " chain=" + chain_res + " arr=" + arr_res + " step=" + ok_step + " dep0=" + ok_dep + " probes=" + probes + " unsealed=" + unsealed + " vm=" + vm_ver)

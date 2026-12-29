@@ -1,0 +1,13 @@
+module NativeDemo alias com.synvra.native_demo
+
+import std.sys
+
+native "libs/arm64-v8a/libfastmath.so" as fastmath:
+    fn fast_add(a: i32, b: i32) -> i32
+    fn fast_mul(a: i64, b: i64) -> i64
+
+sync fn main():
+    val ok = fastmath.load()
+    val status = if ok { "loaded" } else { "fallback" }
+    val path = fastmath.libraryPath()
+    print(f"Native lib {path}: {status} (cpus={Sys.cpus()})")

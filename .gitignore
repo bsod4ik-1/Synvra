@@ -1,0 +1,7 @@
+/target
+/.synvra_cache
+/.synvra
+*.dex
+*.sstub
+*.synpkg
+/dist

@@ -1,0 +1,72 @@
+module BlurHookBridge alias com.swaga.blurbgmessage
+
+import android.graphics: Canvas, Paint
+import .BlurDrawer
+import org.telegram.ui.ActionBar.MessageDrawable
+import org.telegram.ui.Cells.ChatMessageCell
+import org.telegram.ui.ChatActivity
+
+# Hook priority tiers enum
+enum HookTier:
+    Draw,
+    Background,
+    Lifecycle
+
+class BlurHookBridge:
+    static volatile installed: bool = false
+
+    @main_thread
+    @before(MessageDrawable.draw, priority = 10)
+    sync fn onMessageDrawableDraw(param: MethodHookParam, canvas: Canvas, paint: Paint) -> void:
+        guard val drawable = param.thisObject as? MessageDrawable else: return
+        guard canvas != null else: return
+        if BlurDrawer.GlassRenderer.handleDraw(drawable, canvas, paint):
+            param.setResult(null)
+
+    @main_thread
+    @after(ChatMessageCell.drawBackgroundInParent, "()Z", priority = 20)
+    sync fn onDrawBackgroundInParent(param: MethodHookParam) -> void:
+        guard BlurDrawer.GlassRenderer.handleDrawBackgroundInParent(param.thisObject) else: return
+        param.setResult(true)
+
+    @main_thread
+    @after(ChatActivity.onResume, "()V", priority = 30)
+    sync fn onChatActivityResume(param: MethodHookParam) -> void:
+        guard val src = param.thisObject?.navbarContentSourceWallpaper else: return
+        BlurDrawer.WallpaperSource.setSource(src)
+
+    @main_thread
+    @before(ChatActivity.onFragmentDestroy, "()V", priority = 40)
+    sync fn onChatActivityDestroy(param: MethodHookParam) -> void:
+        guard val src = param.thisObject?.navbarContentSourceWallpaper else: return
+        BlurDrawer.WallpaperSource.clearSource(src)
+
+    fn onLoad(context: Object, bridge: Object = null) -> void:
+        val cl = context != null ? context.getClass().getClassLoader() : self.getClass().getClassLoader()
+        installHooks(cl, bridge)
+
+    fn onUnload() -> void: unhookAll()
+
+    static sync fn installHooks(classLoader: ClassLoader, pyBridge: Object = null) -> bool:
+        if pyBridge != null: BlurDrawer.BridgeLog.setPyBridge(pyBridge)
+        if SynvraBridge.isHooksAttached():
+            BlurDrawer.BridgeLog.write("Hooks already active")
+            installed = true
+            return true
+        SynvraBridge.installHooks()
+        val attached = SynvraBridge.attachHooks(classLoader)
+        BlurDrawer.BridgeLog.write(f"Installed native Synvra Xposed hooks: {attached}")
+        installed = attached > 0
+        return attached > 0
+
+    static sync fn unhookAll() -> void:
+        SynvraBridge.unhookAll()
+        BlurDrawer.WallpaperSource.clearSource(null)
+        installed = false
+
+    static sync fn isInstalled() -> bool = SynvraBridge.isHooksAttached()
+
+test "hook tiers definition":
+    assert HookTier.Draw == 0
+    assert HookTier.Background == 1
+    assert HookTier.Lifecycle == 2

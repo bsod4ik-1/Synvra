@@ -1,0 +1,32 @@
+module ControlPanel alias com.synvra.demo
+
+import std.sys
+
+sync fn onTurboToggle():
+    val cpus = Sys.cpus()
+    val mode = if cpus >= 4: "turbo" else: "balanced"
+    print(mode)
+
+sync fn onFpsChange():
+    print("fps updated")
+
+sync fn applySettings():
+    print("settings applied")
+
+sync fn resetSettings():
+    print("settings reset")
+
+panel SettingsPanel(title: "Synvra Control Center", width: 360, height: 640, bg: "#121316"):
+    header(id: "hdr_main", text: "Performance & System", color: "#FFFFFF")
+    section(id: "sec_perf", title: "Engine"):
+        toggle(id: "t_turbo", label: "Turbo Mode", key: "turbo_enabled", default: true, on_change: onTurboToggle)
+        slider(id: "s_fps", label: "FPS Cap", min: 30, max: 120, value: 60, on_change: onFpsChange)
+    divider(id: "div_1")
+    row(id: "row_actions", gap: 12):
+        button(id: "btn_apply", text: "Apply", style: "primary", on_click: applySettings)
+        button(id: "btn_reset", text: "Reset", style: "danger", on_click: resetSettings)
+
+sync fn main():
+    val title = SettingsPanel.title()
+    val count = SettingsPanel.widgetCount()
+    print(f"{title} ({count} widgets)")

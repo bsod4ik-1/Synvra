@@ -1,0 +1,19 @@
+from android.util import Log
+
+struct HookContext:
+    target_id: i32
+    flags: i32
+
+@hook("android.app.Activity", "onCreate", "(Landroid/os/Bundle;)V")
+fn on_activity_create(param):
+    Log.i("SYNVRA_VECTOR", "Intercepted Activity.onCreate on Android 12-17!")
+    defer Log.d("SYNVRA_VECTOR", "Deferred cleanup executed!")
+
+    ctx = HookContext(100, 1)
+    ctx_ref = &ctx
+    Log.d("SYNVRA_VECTOR", "Hook context verified without GC")
+
+fn main():
+    Log.i("SynvraMain", "Bootstrapping Synvra Vector Hook Runtime...")
+    SynvraBridge.installHooks()
+    print("Synvra Vector Hook Injection Ready!")

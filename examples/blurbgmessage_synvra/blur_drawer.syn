@@ -1,0 +1,346 @@
+module BlurDrawer alias com.swaga.blurbgmessage
+
+import android:
+    graphics:
+        Bitmap, BitmapShader, Canvas, Color
+        LinearGradient, Matrix, Paint, Path
+        Point, PorterDuff, PorterDuffColorFilter
+        Rect, Shader
+        drawable: BitmapDrawable, ColorDrawable, Drawable
+    util.Log
+import com.exteragram.messenger.utils.AppUtils
+import .BlurConfig
+import org.telegram:
+    messenger: AndroidUtilities, FileLog, Utilities
+    ui:
+        LaunchActivity
+        ActionBar: BaseFragment, MessageDrawable, Theme
+
+# 1. Zero-heap value struct for render dimensions
+value struct RenderDimension:
+    raw: i32
+
+object BridgeLog:
+    const TAG: String = "BlurBGMessage"
+    volatile pyBridge: Object = null
+
+    sync fn write(msg: String) -> void:
+        try:
+            Log.e(TAG, msg)
+            AppUtils.log(msg)
+            FileLog.d(f"[{TAG}] {msg}")
+            if pyBridge != null: SynvraBridge.callMethod(pyBridge, "run", [msg])
+        catch _ignored:
+            return
+
+    sync fn setPyBridge(bridge: Object) -> void:
+        pyBridge = bridge
+        write(f"Python bridge attached: {bridge}")
+
+extend Drawable:
+    sync fn renderAndBlur() -> Bitmap:
+        try:
+            # 2. Scoped arena block for temporary allocation geometry
+            arena blur_setup:
+                val w = 180
+                val h = 280
+                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+
+                if self is ColorDrawable:
+                    val baseColor = self.getColor()
+                    val p = Paint()
+                    val colors = [baseColor, Theme.multAlpha(baseColor, 0.85f)]
+                    p.setShader(LinearGradient(0.0f, 0.0f, 0.0f, h as f32, colors, null, Shader.TileMode.CLAMP))
+                    canvas.drawRect(0.0f, 0.0f, w as f32, h as f32, p)
+
+                    val light = Paint()
+                    light.setColor(comptime ((32 << 24) | 0x00FFFFFF))
+                    canvas.drawCircle(w / 2.0f, h / 3.0f, w * 0.7f, light)
+                else:
+                    val bounds = Rect(0, 0, w, h)
+                    val oldBounds = self.getBounds()
+                    self.setBounds(bounds)
+                    errdefer self.setBounds(oldBounds)
+                    self.draw(canvas)
+                    self.setBounds(oldBounds)
+
+                return Utilities.stackBlurBitmapWithScaleFactor(bitmap, 4.0f) ?? bitmap
+        catch t:
+            BridgeLog.write(f"[BlurDrawer] renderAndBlur failed: {t}")
+            return null
+
+    sync fn extractBitmap() -> Bitmap:
+        if self is BitmapDrawable:
+            val bmp = self.getBitmap()
+            if bmp != null and not bmp.isRecycled():
+                return Utilities.stackBlurBitmapWithScaleFactor(bmp, 8.0f)
+
+        when self.getClass().getSimpleName():
+            "MotionBackgroundDrawable" ->
+                val bmp = SynvraBridge.callMethod(self, "getBitmap", []) as? Bitmap
+                if bmp != null and not bmp.isRecycled():
+                    return bmp
+            "ChatBackgroundDrawable" ->
+                val inner = SynvraBridge.callMethod(self, "getDrawable", [false]) as? Drawable
+                if inner != null and inner != self:
+                    val extracted = inner.extractBitmap()
+                    if extracted != null:
+                        return extracted
+
+        return self.renderAndBlur()
+
+object WallpaperSource:
+    const MAX_UNWRAP_DEPTH: i32 = 8
+    SOURCE_LOCK: Object = Object()
+    volatile currentSource: Object = null
+    sourceMatrix: Matrix = Matrix()
+    fallbackBitmap: Bitmap = null
+    lastWallpaperDrawable: Drawable = null
+
+    sync fn setSource(source: Object) -> void:
+        lock SOURCE_LOCK:
+            currentSource = source
+        BridgeLog.write(f"[BlurDrawer] setSource: {source}")
+
+    sync fn clearSource(source: Object = null) -> void:
+        cleared = false
+        lock SOURCE_LOCK:
+            if currentSource == source or source == null:
+                currentSource = null
+                cleared = true
+        if cleared:
+            GlassRenderer.invalidateCache()
+            BridgeLog.write("[BlurDrawer] clearSource")
+
+    # 3. Thread affinity: worker thread for heavy source unwrapping
+    @worker
+    sync fn unwrapBitmap(source: Object) -> Bitmap:
+        if source == null: return null
+        let curr: Object = source
+        let steps = 0
+        while curr != null and steps < MAX_UNWRAP_DEPTH:
+            steps += 1
+            val next = SynvraBridge.callMethod(curr, "getSource", [])
+            if next == null or next == curr:
+                break
+            curr = next
+        if curr == null: return null
+        val bmp = SynvraBridge.callMethod(curr, "getBitmap", []) as? Bitmap
+        if bmp != null and not bmp.isRecycled():
+            val srcMat = SynvraBridge.callMethod(curr, "getMatrix", []) as? Matrix
+            if srcMat != null: sourceMatrix.set(srcMat)
+            return bmp
+        return null
+
+    sync fn extractBitmap(drawable: Drawable) -> Bitmap = drawable?.extractBitmap()
+
+    @worker
+    sync fn createDefaultGlassPattern() -> Bitmap:
+        try:
+            val bmp = Bitmap.createBitmap(120, 180, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            c.drawColor(comptime ((255 << 24) | 0x263238))
+            val p = Paint()
+            p.setColor(comptime ((48 << 24) | 0xFFFFFF))
+            c.drawCircle(40.0f, 50.0f, 60.0f, p)
+            p.setColor(comptime (32 << 24))
+            c.drawCircle(80.0f, 130.0f, 70.0f, p)
+            return Utilities.stackBlurBitmapWithScaleFactor(bmp, 4.0f) ?? bmp
+        catch _ignored:
+            return null
+
+    # 4. Zero-exception error union safe inspection helper
+    sync fn validateBitmapSafe(bmp: Bitmap) -> !Bitmap:
+        if bmp == null:
+            return error.NullBitmap
+        if bmp.isRecycled():
+            return error.RecycledBitmap
+        return bmp
+
+    @worker
+    sync fn ensureBitmap() -> Bitmap:
+        if currentSource != null:
+            bmp = unwrapBitmap(currentSource)
+            if bmp != null and not bmp.isRecycled():
+                return bmp
+
+        try:
+            fragment: BaseFragment = LaunchActivity.getLastFragment()
+            if fragment != null and fragment.getClass().getSimpleName() == "ChatActivity":
+                src = fragment.navbarContentSourceWallpaper
+                if src != null:
+                    bmp = unwrapBitmap(src)
+                    if bmp != null and not bmp.isRecycled():
+                        currentSource = src
+                        return bmp
+        catch t:
+            BridgeLog.write(f"[BlurDrawer] ChatActivity lookup error: {t}")
+
+        try:
+            wallpaper = Theme.getCachedWallpaper()
+            if wallpaper != null:
+                if wallpaper == lastWallpaperDrawable and fallbackBitmap != null and not fallbackBitmap.isRecycled():
+                    return fallbackBitmap
+                lastWallpaperDrawable = wallpaper
+                bmp = wallpaper.extractBitmap()
+                if bmp != null:
+                    fallbackBitmap = bmp
+                    sourceMatrix.reset()
+                    return bmp
+        catch t:
+            BridgeLog.write(f"[BlurDrawer] Theme wallpaper error: {t}")
+
+        if fallbackBitmap == null or fallbackBitmap.isRecycled():
+            fallbackBitmap = createDefaultGlassPattern()
+            sourceMatrix.reset()
+        return fallbackBitmap
+
+object GlassRenderer:
+    DRAW_LOCK: Object = Object()
+    glassPaint: Paint = null
+    fullStrokePaint: Paint = null
+    selectedPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    matrix: Matrix = Matrix()
+    canvasMatrix: Matrix = Matrix()
+    matrixValues: [f32] = [f32; 9]
+
+    lastBitmap: Bitmap = null
+    bitmapShader: BitmapShader = null
+    lastTintColor: i32 = 0
+    tintColorFilter: PorterDuffColorFilter = null
+
+    init:
+        glassPaint = Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG)
+        glassPaint.setFilterBitmap(true)
+
+        fullStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        fullStrokePaint.setStyle(Paint.Style.STROKE)
+        fullStrokePaint.setStrokeWidth(AndroidUtilities.dpf2(1.0f))
+
+    # 5. Low-level Dalvik JIT pipeline sync
+    sync fn dalvikPipelineNop() -> void:
+        asm:
+            nop
+
+    inline sync fn packTintColor(baseColor: i32, tintAlpha: i32) -> i32:
+        return (baseColor & 0x00FFFFFF) | (tintAlpha << 24)
+
+    sync fn invalidateCache() -> void:
+        lock DRAW_LOCK:
+            lastBitmap = null
+            bitmapShader = null
+
+    sync fn useGlass(drawable: MessageDrawable, customPaint: Paint = null) -> bool:
+        if not BlurConfig.enabled or customPaint != null: return false
+        if drawable == null: return true
+        if drawable.themePreview or drawable.isCrossfadeBackground: return false
+        return ((drawable.currentType as? i32) ?? 0) != 2
+
+    sync fn getGlassColor(drawable: MessageDrawable) -> i32:
+        if drawable == null: return comptime ((255 << 24) | 0x2A52BE)
+        try:
+            isOut = (drawable.isOut as? bool) ?? false
+            isSelected = drawable.isSelected
+            if isOut:
+                return drawable.getColor(isSelected ? Theme.key_chat_outBubbleSelected : Theme.key_chat_outBubble)
+            return drawable.getColor(isSelected ? Theme.key_chat_inBubbleSelected : Theme.key_chat_inBubble)
+        catch _t:
+            return drawable.getColor(Theme.key_chat_inBubble)
+
+    @main_thread
+    sync fn handleDraw(drawable: MessageDrawable, canvas: Canvas, customPaint: Paint) -> bool:
+        try:
+            guard useGlass(drawable, customPaint) else: return false
+            guard val path = drawable.makePath() else: return false
+            val baseColor = getGlassColor(drawable)
+            val alpha = drawable.getAlpha()
+            val drawn = drawGlass(canvas, path, drawable, baseColor, alpha)
+            if drawn and drawable.isSelected:
+                val selColor = drawable.getColor(Theme.key_chat_outBubbleGradientSelectedOverlay)
+                selectedPaint.setColor(packTintColor(selColor, 0x33))
+                canvas.drawPath(path, selectedPaint)
+            return drawn
+        catch t:
+            BridgeLog.write(f"[BlurDrawer] handleDraw error: {t}")
+            return false
+
+    @main_thread
+    sync fn handleDrawBackgroundInParent(cell: Object) -> bool:
+        guard BlurConfig.enabled and cell != null else: return false
+        try:
+            guard val canDraw = cell.canDrawBackgroundInParent as? bool else: return false
+            guard canDraw else: return false
+            guard cell.currentMessagesGroup == null else: return false
+            return cell.currentMessageObject != null
+        catch _ignored:
+            return false
+
+    @main_thread
+    sync fn drawGlass(canvas: Canvas, path: Path, drawable: MessageDrawable, baseColor: i32, alpha: i32) -> bool:
+        guard alpha > 0 and path != null and canvas != null else: return true
+        try:
+            lock DRAW_LOCK:
+                guard val bmp = WallpaperSource.ensureBitmap() else: return false
+                guard not bmp.isRecycled() else: return false
+
+                dalvikPipelineNop()
+
+                if bmp != lastBitmap or bitmapShader == null:
+                    lastBitmap = bmp
+                    bitmapShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    glassPaint.setShader(bitmapShader)
+
+                # 2. Scoped arena block for matrix coordinate calculations
+                arena matrix_scope:
+                    canvas.getMatrix(canvasMatrix)
+                    canvasMatrix.getValues(matrixValues)
+                    val canvasX = matrixValues[Matrix.MTRANS_X]
+                    val canvasY = matrixValues[Matrix.MTRANS_Y]
+
+                    val display: Point = AndroidUtilities.displaySize
+                    val dispW = display.x as f32
+                    val dispH = display.y as f32
+
+                    if WallpaperSource.sourceMatrix.isIdentity():
+                        val scaleX = dispW / (bmp.getWidth() as f32)
+                        val scaleY = dispH / (bmp.getHeight() as f32)
+                        val scale = scaleX > scaleY ? scaleX : scaleY
+                        matrix.setScale(scale, scale)
+                    else:
+                        matrix.set(WallpaperSource.sourceMatrix)
+
+                    matrix.postTranslate(-canvasX, -canvasY)
+                    bitmapShader.setLocalMatrix(matrix)
+
+                val transparency = BlurConfig.getTransparency()
+                val rawAlpha = Color.alpha(baseColor)
+                val baseAlpha = rawAlpha == 0 ? 255 : rawAlpha
+                val tintAlpha = (baseAlpha * (100 - transparency)) / 100
+                val tintColor = packTintColor(baseColor, tintAlpha)
+
+                if tintColor != lastTintColor or tintColorFilter == null:
+                    lastTintColor = tintColor
+                    tintColorFilter = PorterDuffColorFilter(tintColor, PorterDuff.Mode.SRC_OVER)
+
+                glassPaint.setColorFilter(tintColorFilter)
+                glassPaint.setAlpha(alpha)
+                canvas.drawPath(path, glassPaint)
+
+                if BlurConfig.isBorder():
+                    val brightness = AndroidUtilities.computePerceivedBrightness(baseColor)
+                    val strokeColor = brightness > 0.72f ? 0x30000000 : 0x48FFFFFF
+                    fullStrokePaint.setColor(Theme.multAlpha(strokeColor, (alpha as f32) / 255.0f))
+                    fullStrokePaint.setStrokeWidth(AndroidUtilities.dpf2(1.0f))
+                    canvas.drawPath(path, fullStrokePaint)
+
+                return true
+        catch t:
+            BridgeLog.write(f"[BlurDrawer] drawGlass error: {t}")
+            return false
+
+# 6. Built-in test block
+test "render dimension value struct and pipeline nop":
+    GlassRenderer.dalvikPipelineNop()
+    val dim = RenderDimension(180)
+    assert dim.raw == 180

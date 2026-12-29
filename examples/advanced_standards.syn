@@ -1,0 +1,64 @@
+module AdvancedStandards alias com.test.standards.AdvancedStandards
+
+# 1. Tagged Enum / ADT with variants and tags
+enum HttpStatus:
+    Ok,
+    NotFound,
+    InternalError
+
+# 1. Value Struct (zero-allocation primitive wrapper)
+value struct Meters:
+    raw: i32
+
+# 2. Invariants on Types
+struct NonNegativeCounter:
+    value: i32
+    invariant:
+        self.value >= 0
+
+    fn increment(self) -> void:
+        self.value += 1
+
+# 2. Postconditions with old(...)
+sync fn deposit(current: i32, amount: i32) -> i32:
+    pre amount > 0, "amount must be positive"
+    post r: r == old(current) + amount, "balance check"
+    return current + amount
+
+# 4. Zero-Exception Error Handling with !Type and error.Name
+sync fn parsePositive(val: i32) -> !i32:
+    if val <= 0:
+        return error.NegativeValue
+    return val
+
+# 5. Low-Level Inline Dalvik Assembly
+sync fn dalvikNopAndReturn(x: i32) -> i32:
+    asm:
+        nop
+        return v0
+
+# 6. Thread Affinity Annotations
+@main_thread
+sync fn updateUiText(text: String) -> void:
+    val len = text.length()
+
+@worker
+sync fn processInBackground(data: i32) -> i32:
+    # 3. Scoped Arena Allocator
+    arena local_pool:
+        val temp = data * 2
+    return data * 2
+
+# 7. Built-in Test Blocks
+test "deposit increases balance by exact amount":
+    val balance = 100
+    val updated = deposit(balance, 50)
+    assert updated == 150
+
+test "http status enum tags":
+    val s = HttpStatus.Ok
+    assert s == 0
+
+test "value struct unboxed evaluation":
+    val m = Meters(42)
+    assert m.raw == 42

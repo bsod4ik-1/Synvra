@@ -1,0 +1,44 @@
+from android.os import Build
+from java.lang import StringBuilder
+
+struct Packet:
+    seq: i32
+    payload: i32
+    active: bool
+
+sync fn compute_sync(x: i32) -> i32:
+    return x * 2
+
+fn async_pipeline(seed: i32) -> i32:
+    a = await compute_sync(seed)
+    b = await compute_sync(a + 5)
+    p = Packet(b, 99, true)
+    pref = &mut p
+    pref.seq = b + 1
+    return pref.seq
+
+fn main():
+    sdk = Build.VERSION.SDK_INT
+    print("Android SDK_INT:")
+    print(sdk)
+
+    unsealed = SynvraBridge.unsealHiddenApi()
+    print("Hidden API unsealed:")
+    print(unsealed)
+
+    unsafe_obj = SynvraBridge.getUnsafe()
+    print("Unsafe:")
+    print(unsafe_obj)
+
+    sb = StringBuilder("Synvra-")
+    sb.append("Android17")
+    print(sb.toString())
+
+    # Invasive private field read (AbstractStringBuilder.count -> SynvraBridge.getField)
+    hidden_count = sb.count
+    print("StringBuilder private count:")
+    print(hidden_count)
+
+    res = await async_pipeline(10)
+    print("Async pipeline result:")
+    print(res)
