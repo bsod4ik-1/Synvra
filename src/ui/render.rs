@@ -270,8 +270,8 @@ pub fn render_png_screenshot(trees: &[PreviewTree], error_ids: &HashSet<String>)
         .max()
         .unwrap_or(640);
 
-    let canvas_w = total_w.clamp(1, 4096);
-    let canvas_h = total_h.clamp(1, 4096);
+    let canvas_w = total_w.clamp(1, 16384);
+    let canvas_h = total_h.clamp(1, 16384);
     let first_bg = parse_color_rgba(&trees[0].bg, (18, 19, 22, 255));
     let mut canvas = Canvas::new(canvas_w, canvas_h, first_bg);
 
@@ -499,6 +499,14 @@ pub fn render_svg_preview(trees: &[PreviewTree], error_ids: &HashSet<String>) ->
     svg
 }
 
+fn rgba_to_svg_css(c: (u8, u8, u8, u8)) -> String {
+    if c.3 == 255 {
+        format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+    } else {
+        format!("rgba({},{},{},{:.3})", c.0, c.1, c.2, (c.3 as f64) / 255.0)
+    }
+}
+
 fn write_node_svg(svg: &mut String, node: &PreviewNode, error_ids: &HashSet<String>) {
     if !node.visible {
         return;
@@ -514,77 +522,140 @@ fn write_node_svg(svg: &mut String, node: &PreviewNode, error_ids: &HashSet<Stri
     } else {
         ""
     };
+    let custom_bg = prop(node, "bg").or_else(|| prop(node, "background"));
+    let custom_fg = prop(node, "color")
+        .or_else(|| prop(node, "fg"))
+        .or_else(|| prop(node, "text_color"));
+    let opacity: f64 = prop(node, "opacity").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let op_attr = if (opacity - 1.0).abs() > 1e-3 {
+        format!(" opacity=\"{:.3}\"", opacity.clamp(0.0, 1.0))
+    } else {
+        String::new()
+    };
 
     match node.widget.as_str() {
         "section" | "card" => {
+            let fill = custom_bg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (31, 33, 40, 255))))
+                .unwrap_or_else(|| "#1F2128".to_string());
+            let fg = custom_fg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (191, 196, 214, 255))))
+                .unwrap_or_else(|| "#BFC4D6".to_string());
             svg.push_str(&format!(
-                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"14\" fill=\"#1F2128\"{}/>\n",
-                x, y, w, h, err_stroke
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"14\" fill=\"{}\"{}{}/>\n",
+                x, y, w, h, fill, op_attr, err_stroke
             ));
             if !label.is_empty() {
                 svg.push_str(&format!(
-                    "    <text x=\"{}\" y=\"{}\" fill=\"#BFC4D6\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"600\">{}</text>\n",
-                    x + 12, y + 20, label
+                    "    <text x=\"{}\" y=\"{}\" fill=\"{}\"{} font-family=\"sans-serif\" font-size=\"12\" font-weight=\"600\">{}</text>\n",
+                    x + 12, y + 20, fg, op_attr, label
                 ));
             }
         }
         "button" | "icon_button" | "fab" => {
             let style = prop(node, "style").unwrap_or("primary");
-            let fill = match style {
-                "danger" | "error" => "#D23832",
-                "secondary" | "tonal" => "#484658",
-                _ => "#6750A4",
+            let def_bg = match style {
+                "danger" | "error" => (210, 56, 50, 255),
+                "secondary" | "tonal" => (72, 70, 88, 255),
+                _ => (103, 80, 164, 255),
             };
+            let fill = custom_bg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, def_bg)))
+                .unwrap_or_else(|| rgba_to_svg_css(def_bg));
+            let fg = custom_fg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (255, 255, 255, 255))))
+                .unwrap_or_else(|| "#FFFFFF".to_string());
             svg.push_str(&format!(
-                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" fill=\"{}\"{}/>\n",
-                x, y, w, h, h / 2, fill, err_stroke
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" fill=\"{}\"{}{}/>\n",
+                x, y, w, h, h / 2, fill, op_attr, err_stroke
             ));
             svg.push_str(&format!(
-                "    <text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"#FFFFFF\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\">{}</text>\n",
-                x + w / 2, y + h / 2 + 5, label
+                "    <text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{}\"{} font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\">{}</text>\n",
+                x + w / 2, y + h / 2 + 5, fg, op_attr, label
             ));
         }
         "toggle" | "switch" | "checkbox" => {
             let is_on = matches!(prop(node, "default").or_else(|| prop(node, "value")), Some("true"));
+            let fill = custom_bg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (38, 40, 48, 255))))
+                .unwrap_or_else(|| "#262830".to_string());
+            let fg = custom_fg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (235, 239, 245, 255))))
+                .unwrap_or_else(|| "#EBEFF5".to_string());
             svg.push_str(&format!(
-                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"#262830\"{}/>\n",
-                x, y, w, h, err_stroke
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"{}\"{}{}/>\n",
+                x, y, w, h, fill, op_attr, err_stroke
             ));
             svg.push_str(&format!(
-                "    <text x=\"{}\" y=\"{}\" fill=\"#EBEFF5\" font-family=\"sans-serif\" font-size=\"13\">{}</text>\n",
-                x + 12, y + h / 2 + 5, label
+                "    <text x=\"{}\" y=\"{}\" fill=\"{}\"{} font-family=\"sans-serif\" font-size=\"13\">{}</text>\n",
+                x + 12, y + h / 2 + 5, fg, op_attr, label
             ));
             let track = if is_on { "#725CC6" } else { "#4E505C" };
             let cx = if is_on { x + w - 22 } else { x + w - 42 };
             svg.push_str(&format!(
-                "    <rect x=\"{}\" y=\"{}\" width=\"44\" height=\"24\" rx=\"12\" fill=\"{}\"/>\n",
-                x + w - 56, y + (h - 24) / 2, track
+                "    <rect x=\"{}\" y=\"{}\" width=\"44\" height=\"24\" rx=\"12\" fill=\"{}\"{}/>\n",
+                x + w - 56, y + (h - 24) / 2, track, op_attr
             ));
             svg.push_str(&format!(
-                "    <circle cx=\"{}\" cy=\"{}\" r=\"8\" fill=\"#FFFFFF\"/>\n",
-                cx, y + h / 2
+                "    <circle cx=\"{}\" cy=\"{}\" r=\"8\" fill=\"#FFFFFF\"{}/>\n",
+                cx, y + h / 2, op_attr
             ));
         }
         "slider" => {
+            let fill = custom_bg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (38, 40, 48, 255))))
+                .unwrap_or_else(|| "#262830".to_string());
+            let fg = custom_fg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (235, 239, 245, 255))))
+                .unwrap_or_else(|| "#EBEFF5".to_string());
             svg.push_str(&format!(
-                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"#262830\"{}/>\n",
-                x, y, w, h, err_stroke
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"{}\"{}{}/>\n",
+                x, y, w, h, fill, op_attr, err_stroke
             ));
             let cur = prop(node, "value").or_else(|| prop(node, "default")).unwrap_or("0");
             svg.push_str(&format!(
-                "    <text x=\"{}\" y=\"{}\" fill=\"#EBEFF5\" font-family=\"sans-serif\" font-size=\"12\">{}: {}</text>\n",
-                x + 12, y + 20, label, escape_xml(cur)
+                "    <text x=\"{}\" y=\"{}\" fill=\"{}\"{} font-family=\"sans-serif\" font-size=\"12\">{}: {}</text>\n",
+                x + 12, y + 20, fg, op_attr, label, escape_xml(cur)
             ));
             svg.push_str(&format!(
-                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"6\" rx=\"3\" fill=\"#4A4E5A\"/>\n",
-                x + 12, y + h - 16, (w - 24).max(20)
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"6\" rx=\"3\" fill=\"#4A4E5A\"{}/>\n",
+                x + 12, y + h - 16, (w - 24).max(20), op_attr
+            ));
+        }
+        "input" | "textarea" => {
+            let fill = custom_bg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (30, 32, 38, 255))))
+                .unwrap_or_else(|| "#1E2026".to_string());
+            let fg = custom_fg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (180, 184, 198, 255))))
+                .unwrap_or_else(|| "#B4B8C6".to_string());
+            let hint = escape_xml(prop(node, "placeholder").or_else(|| prop(node, "hint")).unwrap_or(&label));
+            svg.push_str(&format!(
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"8\" fill=\"{}\" stroke=\"#565A68\" stroke-width=\"1\"{}{}/>\n",
+                x, y, w, h, fill, op_attr, err_stroke
+            ));
+            svg.push_str(&format!(
+                "    <text x=\"{}\" y=\"{}\" fill=\"{}\"{} font-family=\"sans-serif\" font-size=\"12\">{}</text>\n",
+                x + 10, y + h / 2 + 4, fg, op_attr, hint
             ));
         }
         "header" | "text" | "label" | "subtitle" => {
+            if let Some(bg_s) = custom_bg {
+                let bg_css = rgba_to_svg_css(parse_color_rgba(bg_s, (18, 19, 22, 255)));
+                svg.push_str(&format!(
+                    "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"4\" fill=\"{}\"{}/>\n",
+                    x, y, w, h, bg_css, op_attr
+                ));
+            }
+            let fg = custom_fg
+                .map(|s| rgba_to_svg_css(parse_color_rgba(s, (255, 255, 255, 255))))
+                .unwrap_or_else(|| "#FFFFFF".to_string());
             svg.push_str(&format!(
-                "    <text x=\"{}\" y=\"{}\" fill=\"#FFFFFF\" font-family=\"sans-serif\" font-size=\"{}\" font-weight=\"{}\">{}</text>\n",
+                "    <text x=\"{}\" y=\"{}\" fill=\"{}\"{} font-family=\"sans-serif\" font-size=\"{}\" font-weight=\"{}\">{}</text>\n",
                 x + 4,
                 y + h / 2 + 5,
+                fg,
+                op_attr,
                 if node.widget == "header" { 16 } else { 13 },
                 if node.widget == "header" { 700 } else { 400 },
                 label

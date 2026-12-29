@@ -1698,9 +1698,9 @@ impl Codegen {
         asm.enable_register_optimization();
         let mut call_args = Vec::with_capacity(self_offset as usize + func.params.len());
 
-        let mut current_param_reg = PARAM_REG_BASE;
+        let mut current_param_reg: u16 = PARAM_REG_BASE as u16;
         if func.takes_self {
-            let self_reg = current_param_reg;
+            let self_reg = current_param_reg as u8;
             current_param_reg += 1;
             self.var_map.insert("self".to_string(), self_reg);
             self.var_types
@@ -1711,9 +1711,18 @@ impl Codegen {
         }
 
         for (i, p) in func.params[..arity].iter().enumerate() {
-            let reg = current_param_reg;
             let desc = &full_param_descs[i];
-            current_param_reg += desc_reg_size(desc) as u8;
+            let sz = desc_reg_size(desc);
+            if current_param_reg + sz > 255 {
+                return Err(format!(
+                    "DEX002: Parameter register limit exceeded in '{}' (needed {} param slots; max {}). Group parameters into a struct.",
+                    func.name,
+                    (current_param_reg - PARAM_REG_BASE as u16) + sz,
+                    255 - PARAM_REG_BASE as u16
+                ));
+            }
+            let reg = current_param_reg as u8;
+            current_param_reg += sz;
             self.var_map.insert(p.name.clone(), reg);
             self.var_types.insert(p.name.clone(), p.param_type.clone());
             self.set_reg_desc(reg, desc);
@@ -1779,13 +1788,6 @@ impl Codegen {
         }
 
         let num_locals = self.max_reg;
-        asm.remap_registers(|r| {
-            if r >= PARAM_REG_BASE {
-                num_locals + (r - PARAM_REG_BASE)
-            } else {
-                r
-            }
-        });
         let total_registers = (num_locals as u16 + self.ins_size).max(1);
         if let Some(err) = self.reg_overflow.take() {
             return Err(err);
@@ -1796,6 +1798,13 @@ impl Codegen {
                 total_registers, self.current_func_name
             ));
         }
+        asm.remap_registers(|r| {
+            if r >= PARAM_REG_BASE {
+                num_locals.saturating_add(r - PARAM_REG_BASE)
+            } else {
+                r
+            }
+        });
         asm.set_counts(total_registers, self.ins_size, self.max_outs_size);
         asm.enable_register_optimization();
         Ok(asm.finish())
@@ -1870,16 +1879,25 @@ impl Codegen {
             }
         }
 
-        // Map parameters to virtual param indices before preconditions
-        let mut current_param_reg = PARAM_REG_BASE + self_offset;
+        // Map parameters to virtual param indices before preconditions (checked in u16 — NEVER wraps u8!)
+        let mut current_param_reg: u16 = PARAM_REG_BASE as u16 + self_offset as u16;
         for p in func.params.iter() {
-            let reg = current_param_reg;
             let desc = if p.param_type == Type::Inferred {
                 "Lsynvra/hook/MethodHookParam;".to_string()
             } else {
                 self.resolve_type_desc(&p.param_type)
             };
-            current_param_reg += desc_reg_size(&desc) as u8;
+            let sz = desc_reg_size(&desc);
+            if current_param_reg + sz > 255 {
+                return Err(format!(
+                    "DEX002: Parameter register limit exceeded in '{}' (needed {} param register slots; max {}). Group parameters into a struct.",
+                    func.name,
+                    (current_param_reg - PARAM_REG_BASE as u16) + sz,
+                    255 - PARAM_REG_BASE as u16
+                ));
+            }
+            let reg = current_param_reg as u8;
+            current_param_reg += sz;
             self.var_map.insert(p.name.clone(), reg);
             self.var_types.insert(p.name.clone(), p.param_type.clone());
             self.set_reg_desc(reg, &desc);
@@ -1975,14 +1993,6 @@ impl Codegen {
         }
 
         let num_locals = self.max_reg;
-        asm.remap_registers(|r| {
-            if r >= PARAM_REG_BASE {
-                num_locals + (r - PARAM_REG_BASE)
-            } else {
-                r
-            }
-        });
-
         let total_registers = (num_locals as u16 + self.ins_size).max(1);
         if let Some(err) = self.reg_overflow.take() {
             return Err(err);
@@ -1993,6 +2003,13 @@ impl Codegen {
                 total_registers, self.current_func_name
             ));
         }
+        asm.remap_registers(|r| {
+            if r >= PARAM_REG_BASE {
+                num_locals.saturating_add(r - PARAM_REG_BASE)
+            } else {
+                r
+            }
+        });
         asm.set_counts(total_registers, self.ins_size, self.max_outs_size);
         asm.enable_register_optimization();
         Ok(asm.finish())
@@ -7698,30 +7715,73 @@ impl Codegen {
                 let l = self.eval_comptime_expr(left)?;
                 let r = self.eval_comptime_expr(right)?;
                 match (l, r) {
-                    (Literal::Int(a), Literal::Int(b)) => match op {
-                        BinaryOp::Add => Some(Literal::Int(a.wrapping_add(b))),
-                        BinaryOp::Sub => Some(Literal::Int(a.wrapping_sub(b))),
-                        BinaryOp::Mul => Some(Literal::Int(a.wrapping_mul(b))),
-                        BinaryOp::Div if b != 0 && !(a == i64::MIN && b == -1) => {
-                            Some(Literal::Int(a.wrapping_div(b)))
+                    (Literal::Int(a), Literal::Int(b)) => {
+                        // Unified bit-width rules across DEX, Native AOT, and comptime:
+                        // If both operands fit in i32, use 32-bit two's-complement wrapping arithmetic
+                        // (so `comptime (2147483647 + 1) == -2147483648` matches runtime!);
+                        // if either operand exceeds i32 range (e.g. `4294967296`), use full 64-bit i64!
+                        let wide = a < i32::MIN as i64
+                            || a > i32::MAX as i64
+                            || b < i32::MIN as i64
+                            || b > i32::MAX as i64;
+                        if wide {
+                            match op {
+                                BinaryOp::Add => Some(Literal::Int(a.wrapping_add(b))),
+                                BinaryOp::Sub => Some(Literal::Int(a.wrapping_sub(b))),
+                                BinaryOp::Mul => Some(Literal::Int(a.wrapping_mul(b))),
+                                BinaryOp::Div if b != 0 && !(a == i64::MIN && b == -1) => {
+                                    Some(Literal::Int(a.wrapping_div(b)))
+                                }
+                                BinaryOp::Mod if b != 0 && !(a == i64::MIN && b == -1) => {
+                                    Some(Literal::Int(a.wrapping_rem(b)))
+                                }
+                                BinaryOp::And => Some(Literal::Int(a & b)),
+                                BinaryOp::Or => Some(Literal::Int(a | b)),
+                                BinaryOp::Xor => Some(Literal::Int(a ^ b)),
+                                BinaryOp::Shl => Some(Literal::Int(a.wrapping_shl((b as u32) & 63))),
+                                BinaryOp::Shr => Some(Literal::Int(a.wrapping_shr((b as u32) & 63))),
+                                BinaryOp::Ushr => {
+                                    Some(Literal::Int(((a as u64).wrapping_shr((b as u32) & 63)) as i64))
+                                }
+                                BinaryOp::Eq => Some(Literal::Bool(a == b)),
+                                BinaryOp::Ne => Some(Literal::Bool(a != b)),
+                                BinaryOp::Lt => Some(Literal::Bool(a < b)),
+                                BinaryOp::Le => Some(Literal::Bool(a <= b)),
+                                BinaryOp::Gt => Some(Literal::Bool(a > b)),
+                                BinaryOp::Ge => Some(Literal::Bool(a >= b)),
+                                _ => None,
+                            }
+                        } else {
+                            let ai = a as i32;
+                            let bi = b as i32;
+                            match op {
+                                BinaryOp::Add => Some(Literal::Int(ai.wrapping_add(bi) as i64)),
+                                BinaryOp::Sub => Some(Literal::Int(ai.wrapping_sub(bi) as i64)),
+                                BinaryOp::Mul => Some(Literal::Int(ai.wrapping_mul(bi) as i64)),
+                                BinaryOp::Div if bi != 0 && !(ai == i32::MIN && bi == -1) => {
+                                    Some(Literal::Int(ai.wrapping_div(bi) as i64))
+                                }
+                                BinaryOp::Mod if bi != 0 && !(ai == i32::MIN && bi == -1) => {
+                                    Some(Literal::Int(ai.wrapping_rem(bi) as i64))
+                                }
+                                BinaryOp::And => Some(Literal::Int((ai & bi) as i64)),
+                                BinaryOp::Or => Some(Literal::Int((ai | bi) as i64)),
+                                BinaryOp::Xor => Some(Literal::Int((ai ^ bi) as i64)),
+                                BinaryOp::Shl => Some(Literal::Int(ai.wrapping_shl((bi as u32) & 31) as i64)),
+                                BinaryOp::Shr => Some(Literal::Int(ai.wrapping_shr((bi as u32) & 31) as i64)),
+                                BinaryOp::Ushr => {
+                                    Some(Literal::Int(((ai as u32).wrapping_shr((bi as u32) & 31)) as i32 as i64))
+                                }
+                                BinaryOp::Eq => Some(Literal::Bool(ai == bi)),
+                                BinaryOp::Ne => Some(Literal::Bool(ai != bi)),
+                                BinaryOp::Lt => Some(Literal::Bool(ai < bi)),
+                                BinaryOp::Le => Some(Literal::Bool(ai <= bi)),
+                                BinaryOp::Gt => Some(Literal::Bool(ai > bi)),
+                                BinaryOp::Ge => Some(Literal::Bool(ai >= bi)),
+                                _ => None,
+                            }
                         }
-                        BinaryOp::Mod if b != 0 && !(a == i64::MIN && b == -1) => {
-                            Some(Literal::Int(a.wrapping_rem(b)))
-                        }
-                        BinaryOp::And => Some(Literal::Int(a & b)),
-                        BinaryOp::Or => Some(Literal::Int(a | b)),
-                        BinaryOp::Xor => Some(Literal::Int(a ^ b)),
-                        BinaryOp::Shl => Some(Literal::Int(a.wrapping_shl(b as u32))),
-                        BinaryOp::Shr => Some(Literal::Int(a.wrapping_shr(b as u32))),
-                        BinaryOp::Ushr => Some(Literal::Int(((a as u64).wrapping_shr(b as u32)) as i64)),
-                        BinaryOp::Eq => Some(Literal::Bool(a == b)),
-                        BinaryOp::Ne => Some(Literal::Bool(a != b)),
-                        BinaryOp::Lt => Some(Literal::Bool(a < b)),
-                        BinaryOp::Le => Some(Literal::Bool(a <= b)),
-                        BinaryOp::Gt => Some(Literal::Bool(a > b)),
-                        BinaryOp::Ge => Some(Literal::Bool(a >= b)),
-                        _ => None,
-                    },
+                    }
                     (Literal::Float(a), Literal::Float(b)) => match op {
                         BinaryOp::Add => Some(Literal::Float(a + b)),
                         BinaryOp::Sub => Some(Literal::Float(a - b)),

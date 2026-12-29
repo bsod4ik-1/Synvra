@@ -101,7 +101,7 @@ impl UiSimReport {
 // Lightweight Synvra AST Handler Executor (executes `assert`, `pre`, `if`, `throw`, math!)
 // ============================================================================
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 enum EvalVal {
     Int(i64),
@@ -127,18 +127,33 @@ impl EvalVal {
             _ => None,
         }
     }
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            EvalVal::Int(n) => Some(*n),
+            EvalVal::Float(f) => Some(*f as i64),
+            _ => None,
+        }
+    }
+}
+
+enum ExecFlow {
+    Next,
+    Return(EvalVal),
+    Break,
+    Continue,
 }
 
 struct HandlerEnv<'a> {
     fns: HashMap<String, &'a FunctionDef>,
-    vars: HashMap<String, EvalVal>,
+    globals: HashMap<String, EvalVal>,
     steps: usize,
+    call_depth: usize,
 }
 
 impl<'a> HandlerEnv<'a> {
     fn new(modules: &'a [Module]) -> Self {
         let mut fns = HashMap::new();
-        let mut vars = HashMap::new();
+        let mut globals = HashMap::new();
         for m in modules {
             for f in &m.functions {
                 fns.insert(f.name.clone(), f);
@@ -151,19 +166,63 @@ impl<'a> HandlerEnv<'a> {
             }
             for g in &m.globals {
                 if let Expr::Literal(lit) = &g.value {
-                    vars.insert(g.name.clone(), eval_lit(lit));
+                    globals.insert(g.name.clone(), eval_lit(lit));
                 }
             }
         }
-        Self { fns, vars, steps: 0 }
+        Self {
+            fns,
+            globals,
+            steps: 0,
+            call_depth: 0,
+        }
     }
 
     fn run_handler(&mut self, name: &str) -> Result<(), String> {
+        // Reset step budget per action so 51+ independent clicks never falsely trip infinite-loop budget (Fixes #40!)
+        self.steps = 0;
+        self.call_depth = 0;
+        let _ = self.call_fn(name, &[])?;
+        Ok(())
+    }
+
+    fn call_fn(&mut self, name: &str, args: &[EvalVal]) -> Result<EvalVal, String> {
         let Some(&func) = self.fns.get(name) else {
-            return Err(format!("Handler '{}' is not defined", name));
+            return Err(format!("Handler/function '{}' is not defined", name));
         };
+        if self.call_depth > 64 {
+            return Err(format!("Call depth exceeded in '{}' (possible infinite recursion)", name));
+        }
+
+        // Strict arity check (Fixes #36: rejects handler expecting required args called with 0!)
+        let required_args = func.params.iter().filter(|p| p.default_value.is_none()).count();
+        if args.len() < required_args || args.len() > func.params.len() {
+            return Err(format!(
+                "Wrong argument count for '{}': expected {}..={}, got {}",
+                name,
+                required_args,
+                func.params.len(),
+                args.len()
+            ));
+        }
+
+        // Fresh isolated local frame per call (Fixes #35 & #37: params bound, locals never leak!)
+        let mut locals: HashMap<String, EvalVal> = HashMap::new();
+        let empty_old: Vec<(Expr, EvalVal)> = Vec::new();
+        for (idx, p) in func.params.iter().enumerate() {
+            let val = if let Some(v) = args.get(idx) {
+                v.clone()
+            } else if let Some(ref def_expr) = p.default_value {
+                self.eval_expr(def_expr, &locals, &empty_old)?
+            } else {
+                EvalVal::Null
+            };
+            locals.insert(p.name.clone(), val);
+        }
+
+        // Check `pre` preconditions on EVERY call (top-level AND nested — Fixes #36!)
         for pre in &func.preconditions {
-            let v = self.eval_expr(&pre.cond)?;
+            let v = self.eval_expr(&pre.cond, &locals, &empty_old)?;
             if !v.as_bool() {
                 return Err(format!(
                     "Precondition failed in '{}': {}",
@@ -172,26 +231,73 @@ impl<'a> HandlerEnv<'a> {
                 ));
             }
         }
-        self.exec_stmts(&func.body)?;
-        Ok(())
+
+        // Capture `old(...)` expressions for postconditions BEFORE body executes
+        let mut old_vals: Vec<(Expr, EvalVal)> = Vec::new();
+        for post in &func.postconditions {
+            let mut needed = Vec::new();
+            collect_old_exprs(&post.cond, &mut needed);
+            for oe in needed {
+                if !old_vals.iter().any(|(e, _)| e == &oe) {
+                    let val = self.eval_expr(&oe, &locals, &empty_old)?;
+                    old_vals.push((oe, val));
+                }
+            }
+        }
+
+        self.call_depth += 1;
+        let flow_res = self.exec_stmts(&func.body, &mut locals, &old_vals);
+        self.call_depth -= 1;
+
+        let ret_val = match flow_res? {
+            ExecFlow::Return(v) => v,
+            ExecFlow::Next | ExecFlow::Break | ExecFlow::Continue => EvalVal::Null,
+        };
+
+        // Check `post` postconditions BEFORE returning (Fixes #36!)
+        for post in &func.postconditions {
+            let mut post_locals = locals.clone();
+            if let Some(ref ret_bind) = post.ret_binding {
+                post_locals.insert(ret_bind.clone(), ret_val.clone());
+            }
+            let ok = self.eval_expr(&post.cond, &post_locals, &old_vals)?.as_bool();
+            if !ok {
+                return Err(format!(
+                    "Postcondition failed in '{}': {}",
+                    name,
+                    post.message.as_deref().unwrap_or("false")
+                ));
+            }
+        }
+
+        Ok(ret_val)
     }
 
-    fn exec_stmts(&mut self, stmts: &[Stmt]) -> Result<Option<EvalVal>, String> {
+    fn exec_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        locals: &mut HashMap<String, EvalVal>,
+        old_vals: &[(Expr, EvalVal)],
+    ) -> Result<ExecFlow, String> {
         for s in stmts {
             self.steps += 1;
             if self.steps > 5000 {
                 return Err("Handler exceeded simulation step budget (possible infinite loop)".to_string());
             }
             match s {
-                Stmt::Assign { target, value, .. } => {
-                    let v = self.eval_expr(value)?;
-                    self.vars.insert(target.clone(), v);
+                Stmt::Assign { target, explicit_type, value } => {
+                    let v = self.eval_expr(value, locals, old_vals)?;
+                    if !locals.contains_key(target) && explicit_type.is_none() && self.globals.contains_key(target) {
+                        self.globals.insert(target.clone(), v);
+                    } else {
+                        locals.insert(target.clone(), v);
+                    }
                 }
                 Stmt::Expr(e) => {
-                    let _ = self.eval_expr(e)?;
+                    let _ = self.eval_expr(e, locals, old_vals)?;
                 }
                 Stmt::ContractAssert { cond, message } => {
-                    let v = self.eval_expr(cond)?;
+                    let v = self.eval_expr(cond, locals, old_vals)?;
                     if !v.as_bool() {
                         return Err(format!(
                             "Assertion failed: {}",
@@ -200,85 +306,186 @@ impl<'a> HandlerEnv<'a> {
                     }
                 }
                 Stmt::Throw(e) => {
-                    let v = self.eval_expr(e)?;
+                    let v = self.eval_expr(e, locals, old_vals)?;
                     return Err(format!("Handler threw exception: {:?}", v));
                 }
                 Stmt::Return(opt) => {
                     let v = match opt {
-                        Some(e) => self.eval_expr(e)?,
+                        Some(e) => self.eval_expr(e, locals, old_vals)?,
                         None => EvalVal::Null,
                     };
-                    return Ok(Some(v));
+                    return Ok(ExecFlow::Return(v));
                 }
+                Stmt::Break => return Ok(ExecFlow::Break),
+                Stmt::Continue => return Ok(ExecFlow::Continue),
                 Stmt::If { cond, then_branch, else_branch } => {
-                    if self.eval_expr(cond)?.as_bool() {
-                        if let Some(r) = self.exec_stmts(then_branch)? {
-                            return Ok(Some(r));
+                    if self.eval_expr(cond, locals, old_vals)?.as_bool() {
+                        match self.exec_stmts(then_branch, locals, old_vals)? {
+                            ExecFlow::Next => {}
+                            other => return Ok(other),
                         }
                     } else if let Some(eb) = else_branch {
-                        if let Some(r) = self.exec_stmts(eb)? {
-                            return Ok(Some(r));
+                        match self.exec_stmts(eb, locals, old_vals)? {
+                            ExecFlow::Next => {}
+                            other => return Ok(other),
                         }
                     }
                 }
                 Stmt::Guard { cond, else_branch } => {
-                    if !self.eval_expr(cond)?.as_bool() {
-                        if let Some(r) = self.exec_stmts(else_branch)? {
-                            return Ok(Some(r));
+                    if !self.eval_expr(cond, locals, old_vals)?.as_bool() {
+                        match self.exec_stmts(else_branch, locals, old_vals)? {
+                            ExecFlow::Next => {}
+                            other => return Ok(other),
                         }
                     }
                 }
-                Stmt::TryCatch { try_body, catch_body, .. } => {
-                    if self.exec_stmts(try_body).is_err() {
-                        if let Some(r) = self.exec_stmts(catch_body)? {
-                            return Ok(Some(r));
+                Stmt::While { cond, body } => {
+                    // Real `while` loop execution with step guard (Fixes #31!)
+                    while self.eval_expr(cond, locals, old_vals)?.as_bool() {
+                        self.steps += 1;
+                        if self.steps > 5000 {
+                            return Err("Handler exceeded simulation step budget (possible infinite loop)".to_string());
+                        }
+                        match self.exec_stmts(body, locals, old_vals)? {
+                            ExecFlow::Next | ExecFlow::Continue => {}
+                            ExecFlow::Break => break,
+                            ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
+                        }
+                    }
+                }
+                Stmt::For { var, start, end, body } => {
+                    // Real `for` loop execution (Fixes #31!)
+                    let s_val = self.eval_expr(start, locals, old_vals)?.as_i64().unwrap_or(0);
+                    let e_val = self.eval_expr(end, locals, old_vals)?.as_i64().unwrap_or(0);
+                    let prev_var = locals.get(var).cloned();
+                    for i in s_val..e_val {
+                        self.steps += 1;
+                        if self.steps > 5000 {
+                            return Err("Handler exceeded simulation step budget (possible infinite loop)".to_string());
+                        }
+                        locals.insert(var.clone(), EvalVal::Int(i));
+                        match self.exec_stmts(body, locals, old_vals)? {
+                            ExecFlow::Next | ExecFlow::Continue => {}
+                            ExecFlow::Break => break,
+                            ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
+                        }
+                    }
+                    if let Some(pv) = prev_var {
+                        locals.insert(var.clone(), pv);
+                    } else {
+                        locals.remove(var);
+                    }
+                }
+                Stmt::TryCatch { try_body, catch_var, catch_body, .. } => {
+                    // Propagate Return/Break/Continue cleanly out of try/catch (Fixes #41!)
+                    match self.exec_stmts(try_body, locals, old_vals) {
+                        Ok(ExecFlow::Next) => {}
+                        Ok(other) => return Ok(other),
+                        Err(err_msg) => {
+                            let prev_cv = catch_var.as_ref().and_then(|cv| locals.get(cv).cloned());
+                            if let Some(cv) = catch_var {
+                                locals.insert(cv.clone(), EvalVal::Str(err_msg));
+                            }
+                            let c_res = self.exec_stmts(catch_body, locals, old_vals)?;
+                            if let Some(cv) = catch_var {
+                                if let Some(pv) = prev_cv {
+                                    locals.insert(cv.clone(), pv);
+                                } else {
+                                    locals.remove(cv);
+                                }
+                            }
+                            match c_res {
+                                ExecFlow::Next => {}
+                                other => return Ok(other),
+                            }
                         }
                     }
                 }
                 Stmt::Block(b) | Stmt::Arena { body: b, .. } | Stmt::Lock { body: b, .. } => {
-                    if let Some(r) = self.exec_stmts(b)? {
-                        return Ok(Some(r));
+                    match self.exec_stmts(b, locals, old_vals)? {
+                        ExecFlow::Next => {}
+                        other => return Ok(other),
                     }
                 }
                 _ => {}
             }
         }
-        Ok(None)
+        Ok(ExecFlow::Next)
     }
 
-    fn eval_expr(&mut self, expr: &Expr) -> Result<EvalVal, String> {
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        locals: &HashMap<String, EvalVal>,
+        old_vals: &[(Expr, EvalVal)],
+    ) -> Result<EvalVal, String> {
         match expr {
             Expr::Literal(l) => Ok(eval_lit(l)),
-            Expr::Ident(n) => Ok(self.vars.get(n).cloned().unwrap_or(EvalVal::Int(0))),
+            Expr::Ident(n) => {
+                // Unknown identifiers MUST fail instead of silently returning 0 (Fixes #34!)
+                if let Some(v) = locals.get(n).or_else(|| self.globals.get(n)) {
+                    Ok(v.clone())
+                } else {
+                    Err(format!("Undefined variable '{}' in UI handler", n))
+                }
+            }
+            Expr::Old(inner) => {
+                if let Some((_, v)) = old_vals.iter().find(|(e, _)| e == inner.as_ref()) {
+                    return Ok(v.clone());
+                }
+                self.eval_expr(inner, locals, old_vals)
+            }
             Expr::Unary { op, expr } => {
-                let v = self.eval_expr(expr)?;
+                let v = self.eval_expr(expr, locals, old_vals)?;
                 match op {
                     UnaryOp::Not => Ok(EvalVal::Bool(!v.as_bool())),
                     UnaryOp::Neg => match v {
                         EvalVal::Int(n) => Ok(EvalVal::Int(n.wrapping_neg())),
                         EvalVal::Float(f) => Ok(EvalVal::Float(-f)),
-                        _ => Ok(EvalVal::Int(0)),
+                        other => Err(format!("Cannot negate {:?}", other)),
                     },
                 }
             }
             Expr::Logical { op, left, right } => {
-                let l = self.eval_expr(left)?.as_bool();
+                let l = self.eval_expr(left, locals, old_vals)?.as_bool();
                 match op {
-                    LogicalOp::And => Ok(EvalVal::Bool(l && self.eval_expr(right)?.as_bool())),
-                    LogicalOp::Or => Ok(EvalVal::Bool(l || self.eval_expr(right)?.as_bool())),
+                    LogicalOp::And => Ok(EvalVal::Bool(l && self.eval_expr(right, locals, old_vals)?.as_bool())),
+                    LogicalOp::Or => Ok(EvalVal::Bool(l || self.eval_expr(right, locals, old_vals)?.as_bool())),
                 }
             }
             Expr::Ternary { cond, then_expr, else_expr } => {
-                if self.eval_expr(cond)?.as_bool() {
-                    self.eval_expr(then_expr)
+                if self.eval_expr(cond, locals, old_vals)?.as_bool() {
+                    self.eval_expr(then_expr, locals, old_vals)
                 } else {
-                    self.eval_expr(else_expr)
+                    self.eval_expr(else_expr, locals, old_vals)
                 }
             }
             Expr::Binary { op, left, right } => {
-                let l = self.eval_expr(left)?;
-                let r = self.eval_expr(right)?;
+                let l = self.eval_expr(left, locals, old_vals)?;
+                let r = self.eval_expr(right, locals, old_vals)?;
+                // Full typed operator semantics (Fixes #33: Bool==Bool, Str==Str, 3.0/2.0, 5%2!)
                 match (l, r) {
+                    (EvalVal::Bool(a), EvalVal::Bool(b)) => match op {
+                        BinaryOp::Eq => Ok(EvalVal::Bool(a == b)),
+                        BinaryOp::Ne => Ok(EvalVal::Bool(a != b)),
+                        _ => Err(format!("Unsupported bool operator {:?}", op)),
+                    },
+                    (EvalVal::Str(a), EvalVal::Str(b)) => match op {
+                        BinaryOp::Eq => Ok(EvalVal::Bool(a == b)),
+                        BinaryOp::Ne => Ok(EvalVal::Bool(a != b)),
+                        BinaryOp::Add => Ok(EvalVal::Str(format!("{}{}", a, b))),
+                        _ => Err(format!("Unsupported string operator {:?}", op)),
+                    },
+                    (EvalVal::Null, EvalVal::Null) => match op {
+                        BinaryOp::Eq => Ok(EvalVal::Bool(true)),
+                        BinaryOp::Ne => Ok(EvalVal::Bool(false)),
+                        _ => Ok(EvalVal::Bool(false)),
+                    },
+                    (EvalVal::Null, _) | (_, EvalVal::Null) => match op {
+                        BinaryOp::Eq => Ok(EvalVal::Bool(false)),
+                        BinaryOp::Ne => Ok(EvalVal::Bool(true)),
+                        _ => Err("Null operand in arithmetic/comparison".to_string()),
+                    },
                     (EvalVal::Int(a), EvalVal::Int(b)) => match op {
                         BinaryOp::Add => Ok(EvalVal::Int(a.wrapping_add(b))),
                         BinaryOp::Sub => Ok(EvalVal::Int(a.wrapping_sub(b))),
@@ -290,13 +497,25 @@ impl<'a> HandlerEnv<'a> {
                                 Ok(EvalVal::Int(a.wrapping_div(b)))
                             }
                         }
+                        BinaryOp::Mod => {
+                            if b == 0 {
+                                Err("Modulo by zero in UI handler".to_string())
+                            } else {
+                                Ok(EvalVal::Int(a.wrapping_rem(b)))
+                            }
+                        }
+                        BinaryOp::And => Ok(EvalVal::Int(a & b)),
+                        BinaryOp::Or => Ok(EvalVal::Int(a | b)),
+                        BinaryOp::Xor => Ok(EvalVal::Int(a ^ b)),
+                        BinaryOp::Shl => Ok(EvalVal::Int(a.wrapping_shl(b as u32))),
+                        BinaryOp::Shr => Ok(EvalVal::Int(a.wrapping_shr(b as u32))),
+                        BinaryOp::Ushr => Ok(EvalVal::Int(((a as u32).wrapping_shr((b as u32) & 31)) as i32 as i64)),
                         BinaryOp::Eq => Ok(EvalVal::Bool(a == b)),
                         BinaryOp::Ne => Ok(EvalVal::Bool(a != b)),
                         BinaryOp::Lt => Ok(EvalVal::Bool(a < b)),
                         BinaryOp::Le => Ok(EvalVal::Bool(a <= b)),
                         BinaryOp::Gt => Ok(EvalVal::Bool(a > b)),
                         BinaryOp::Ge => Ok(EvalVal::Bool(a >= b)),
-                        _ => Ok(EvalVal::Int(0)),
                     },
                     (a, b) => {
                         if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
@@ -304,35 +523,96 @@ impl<'a> HandlerEnv<'a> {
                                 BinaryOp::Add => Ok(EvalVal::Float(fa + fb)),
                                 BinaryOp::Sub => Ok(EvalVal::Float(fa - fb)),
                                 BinaryOp::Mul => Ok(EvalVal::Float(fa * fb)),
-                                BinaryOp::Eq => Ok(EvalVal::Bool(fa == fb)),
-                                BinaryOp::Ne => Ok(EvalVal::Bool(fa != fb)),
+                                BinaryOp::Div => {
+                                    if fb == 0.0 {
+                                        Err("Float division by zero in UI handler".to_string())
+                                    } else {
+                                        Ok(EvalVal::Float(fa / fb))
+                                    }
+                                }
+                                BinaryOp::Mod => {
+                                    if fb == 0.0 {
+                                        Err("Float modulo by zero in UI handler".to_string())
+                                    } else {
+                                        Ok(EvalVal::Float(fa % fb))
+                                    }
+                                }
+                                BinaryOp::Eq => Ok(EvalVal::Bool((fa - fb).abs() < 1e-12)),
+                                BinaryOp::Ne => Ok(EvalVal::Bool((fa - fb).abs() >= 1e-12)),
                                 BinaryOp::Lt => Ok(EvalVal::Bool(fa < fb)),
                                 BinaryOp::Le => Ok(EvalVal::Bool(fa <= fb)),
                                 BinaryOp::Gt => Ok(EvalVal::Bool(fa > fb)),
                                 BinaryOp::Ge => Ok(EvalVal::Bool(fa >= fb)),
-                                _ => Ok(EvalVal::Float(0.0)),
+                                _ => Err(format!("Unsupported float operator {:?}", op)),
                             }
                         } else {
-                            Ok(EvalVal::Bool(false))
+                            match op {
+                                BinaryOp::Eq => Ok(EvalVal::Bool(false)),
+                                BinaryOp::Ne => Ok(EvalVal::Bool(true)),
+                                _ => Err(format!("Incompatible operands {:?} {:?} {:?}", a, op, b)),
+                            }
                         }
                     }
                 }
             }
             Expr::Call { callee, args } => {
+                let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    let _ = self.eval_expr(a)?;
+                    eval_args.push(self.eval_expr(a, locals, old_vals)?);
                 }
                 if let Expr::Ident(n) = callee.as_ref() {
-                    if let Some(&func) = self.fns.get(n) {
-                        if let Some(r) = self.exec_stmts(&func.body)? {
-                            return Ok(r);
+                    if n == "print" {
+                        return Ok(EvalVal::Null);
+                    }
+                    if self.fns.contains_key(n) {
+                        return self.call_fn(n, &eval_args);
+                    }
+                }
+                if let Expr::MemberAccess { object, member } = callee.as_ref() {
+                    if let Expr::Ident(obj) = object.as_ref() {
+                        if obj == "Sys" {
+                            return match member.as_str() {
+                                "cpus" => Ok(EvalVal::Int(
+                                    std::thread::available_parallelism()
+                                        .map(|n| n.get() as i64)
+                                        .unwrap_or(4),
+                                )),
+                                "nowMs" => Ok(EvalVal::Int(1_700_000_000_000)),
+                                "nanoTime" => Ok(EvalVal::Int(1_700_000_000_000_000)),
+                                "env" | "prop" => Ok(EvalVal::Str(String::new())),
+                                _ => Ok(EvalVal::Null),
+                            };
+                        }
+                        let qual = format!("{}.{}", obj, member);
+                        if self.fns.contains_key(&qual) {
+                            return self.call_fn(&qual, &eval_args);
                         }
                     }
                 }
                 Ok(EvalVal::Null)
             }
+            Expr::Comptime(inner) | Expr::Borrow { expr: inner, .. } | Expr::Deref(inner) => {
+                self.eval_expr(inner, locals, old_vals)
+            }
             _ => Ok(EvalVal::Null),
         }
+    }
+}
+
+fn collect_old_exprs(expr: &Expr, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::Old(inner) => out.push(inner.as_ref().clone()),
+        Expr::Unary { expr: e, .. } | Expr::Comptime(e) => collect_old_exprs(e, out),
+        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+            collect_old_exprs(left, out);
+            collect_old_exprs(right, out);
+        }
+        Expr::Ternary { cond, then_expr, else_expr } => {
+            collect_old_exprs(cond, out);
+            collect_old_exprs(then_expr, out);
+            collect_old_exprs(else_expr, out);
+        }
+        _ => {}
     }
 }
 
@@ -353,62 +633,115 @@ fn prop_of<'a>(node: &'a PreviewNode, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+#[derive(Clone, Copy)]
+struct WidgetEntry<'a> {
+    node: &'a PreviewNode,
+    inside_scroll: bool,
+}
+
 fn collect_widgets<'a>(
     panel_name: &str,
     nodes: &'a [PreviewNode],
-    by_scoped: &mut HashMap<(String, String), &'a PreviewNode>,
-    by_bare: &mut HashMap<String, Vec<(String, &'a PreviewNode)>>,
-    ordered_interactive: &mut Vec<(String, String, &'a PreviewNode)>,
+    inside_scroll: bool,
+    by_scoped: &mut HashMap<(String, String), WidgetEntry<'a>>,
+    by_bare: &mut HashMap<String, Vec<(String, WidgetEntry<'a>)>>,
+    ordered_interactive: &mut Vec<(String, String, WidgetEntry<'a>)>,
     anon_idx: &mut usize,
 ) {
     for n in nodes {
+        let entry = WidgetEntry { node: n, inside_scroll };
         let is_interactive = matches!(
             n.widget.as_str(),
             "button" | "icon_button" | "fab" | "menu_item" | "toggle" | "switch"
                 | "checkbox" | "slider" | "input" | "textarea"
         );
         if let Some(ref id) = n.id {
-            by_scoped.insert((panel_name.to_string(), id.clone()), n);
+            by_scoped.insert((panel_name.to_string(), id.clone()), entry);
             by_bare
                 .entry(id.clone())
                 .or_default()
-                .push((panel_name.to_string(), n));
+                .push((panel_name.to_string(), entry));
             if is_interactive {
-                ordered_interactive.push((panel_name.to_string(), id.clone(), n));
+                ordered_interactive.push((panel_name.to_string(), id.clone(), entry));
             }
         } else if is_interactive {
             *anon_idx += 1;
             let synth = format!("<anon_{}_{}>", n.widget, *anon_idx);
-            by_scoped.insert((panel_name.to_string(), synth.clone()), n);
-            ordered_interactive.push((panel_name.to_string(), synth, n));
+            by_scoped.insert((panel_name.to_string(), synth.clone()), entry);
+            ordered_interactive.push((panel_name.to_string(), synth, entry));
         }
-        collect_widgets(panel_name, &n.children, by_scoped, by_bare, ordered_interactive, anon_idx);
+        let child_scroll = inside_scroll
+            || n.widget == "scroll"
+            || prop_of(n, "scrollable") == Some("true");
+        collect_widgets(
+            panel_name,
+            &n.children,
+            child_scroll,
+            by_scoped,
+            by_bare,
+            ordered_interactive,
+            anon_idx,
+        );
+    }
+}
+
+fn scoped_state_key(panel: &str, id: &str, node: &PreviewNode) -> String {
+    if let Some(k) = prop_of(node, "key").or_else(|| prop_of(node, "bind")) {
+        k.to_string()
+    } else {
+        // Scope unnamed keys by panel so two panels with `id: "t"` never overwrite each other (Fixes #38!)
+        format!("{}#{}", panel, id)
     }
 }
 
 /// Runs interactive UI actions with REAL handler execution, strict widget-action validation,
-/// visibility/enabled inheritance, step validation, and atomic state updates.
+/// visibility/enabled/viewport-reachability checks, isolated panel state, and atomic updates.
 pub fn run_ui_simulation(
     modules: &[Module],
     actions: &[String],
     device_label: &str,
     viewport: Option<(i32, i32)>,
 ) -> UiSimReport {
+    run_ui_simulation_inner(modules, actions, None, 0, device_label, viewport)
+}
+
+/// Deterministic randomized UI fuzz testing (`synvra ui-test --random-actions N --seed S`).
+pub fn run_ui_simulation_random(
+    modules: &[Module],
+    random_count: usize,
+    seed: u64,
+    device_label: &str,
+    viewport: Option<(i32, i32)>,
+) -> UiSimReport {
+    run_ui_simulation_inner(modules, &[], Some(random_count), seed, device_label, viewport)
+}
+
+fn run_ui_simulation_inner(
+    modules: &[Module],
+    actions: &[String],
+    random_count: Option<usize>,
+    seed: u64,
+    device_label: &str,
+    viewport: Option<(i32, i32)>,
+) -> UiSimReport {
     let known_targets = collect_known_ui_targets(modules);
     let mut trees = Vec::new();
+    let mut panel_bounds: HashMap<String, (i32, i32)> = HashMap::new();
     for m in modules {
         for decl in &m.ui_decls {
             let (ow, oh) = match viewport {
                 Some((w, h)) => (Some(w), Some(h)),
                 None => (None, None),
             };
-            trees.push(compute_layout_for_viewport(decl, ow, oh));
+            let t = compute_layout_for_viewport(decl, ow, oh);
+            panel_bounds.insert(t.name.clone(), (t.rect.w, t.rect.h));
+            trees.push(t);
         }
     }
 
-    let mut by_scoped: HashMap<(String, String), &PreviewNode> = HashMap::new();
-    let mut by_bare: HashMap<String, Vec<(String, &PreviewNode)>> = HashMap::new();
-    let mut ordered_interactive: Vec<(String, String, &PreviewNode)> = Vec::new();
+    let mut by_scoped: HashMap<(String, String), WidgetEntry> = HashMap::new();
+    let mut by_bare: HashMap<String, Vec<(String, WidgetEntry)>> = HashMap::new();
+    let mut ordered_interactive: Vec<(String, String, WidgetEntry)> = Vec::new();
     let mut anon_idx = 0usize;
     let mut state: BTreeMap<String, String> = BTreeMap::new();
 
@@ -416,18 +749,16 @@ pub fn run_ui_simulation(
         collect_widgets(
             &t.name,
             &t.children,
+            false,
             &mut by_scoped,
             &mut by_bare,
             &mut ordered_interactive,
             &mut anon_idx,
         );
     }
-    for (_, id, n) in &ordered_interactive {
-        let key = prop_of(n, "key")
-            .or_else(|| prop_of(n, "bind"))
-            .unwrap_or(id.as_str())
-            .to_string();
-        if let Some(def) = prop_of(n, "default").or_else(|| prop_of(n, "value")) {
+    for (panel, id, entry) in &ordered_interactive {
+        let key = scoped_state_key(panel, id, entry.node);
+        if let Some(def) = prop_of(entry.node, "default").or_else(|| prop_of(entry.node, "value")) {
             state.insert(key, def.to_string());
         }
     }
@@ -438,43 +769,76 @@ pub fn run_ui_simulation(
         .unwrap_or_else(|| "<none>".to_string());
     let mut exec_env = HandlerEnv::new(modules);
 
-    let effective_actions: Vec<(Option<String>, String)> =
-        if actions.is_empty() || actions.iter().any(|a| a == "all") {
-            let mut auto = Vec::new();
-            for (panel, id, n) in &ordered_interactive {
-                if !n.visible || !n.enabled {
-                    continue;
-                }
-                match n.widget.as_str() {
-                    "button" | "icon_button" | "fab" | "menu_item" => {
-                        auto.push((Some(panel.clone()), format!("click:{}", id)))
-                    }
-                    "toggle" | "switch" | "checkbox" => {
-                        auto.push((Some(panel.clone()), format!("toggle:{}", id)))
-                    }
-                    "slider" => {
-                        let lo: f64 = prop_of(n, "min").and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                        let hi: f64 = prop_of(n, "max").and_then(|s| s.parse().ok()).unwrap_or(100.0);
-                        let step: f64 = prop_of(n, "step")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(1.0)
-                            .max(1e-6);
-                        let steps_n = ((hi - lo) / (2.0 * step)).floor().max(0.0);
-                        let aligned = (lo + steps_n * step).clamp(lo, hi);
-                        auto.push((Some(panel.clone()), format!("slide:{}={}", id, aligned)));
-                    }
-                    "input" | "textarea" => {
-                        if prop_of(n, "readonly") != Some("true") {
-                            auto.push((Some(panel.clone()), format!("input:{}=synvra_test", id)));
-                        }
-                    }
-                    _ => {}
+    let build_auto_action = |panel: &str, id: &str, n: &PreviewNode| -> Option<(Option<String>, String)> {
+        match n.widget.as_str() {
+            "button" | "icon_button" | "fab" | "menu_item" => {
+                Some((Some(panel.to_string()), format!("click:{}", id)))
+            }
+            "toggle" | "switch" | "checkbox" => {
+                Some((Some(panel.to_string()), format!("toggle:{}", id)))
+            }
+            "slider" => {
+                // Never panic on inverted/NaN min..max bounds (Fixes #30!)
+                let lo: f64 = prop_of(n, "min").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let hi: f64 = prop_of(n, "max").and_then(|s| s.parse().ok()).unwrap_or(100.0);
+                if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                    Some((Some(panel.to_string()), format!("slide:{}={}", id, lo)))
+                } else {
+                    let step: f64 = prop_of(n, "step")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(1.0)
+                        .max(1e-6);
+                    let steps_n = ((hi - lo) / (2.0 * step)).floor().max(0.0);
+                    let aligned = (lo + steps_n * step).clamp(lo, hi);
+                    Some((Some(panel.to_string()), format!("slide:{}={}", id, aligned)))
                 }
             }
-            auto
-        } else {
-            actions.iter().map(|a| (None, a.clone())).collect()
-        };
+            "input" | "textarea" => {
+                if prop_of(n, "readonly") != Some("true") {
+                    Some((Some(panel.to_string()), format!("input:{}=synvra_test", id)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let effective_actions: Vec<(Option<String>, String)> = if let Some(rcount) = random_count {
+        let mut pool = Vec::new();
+        for (panel, id, entry) in &ordered_interactive {
+            if entry.node.visible && entry.node.enabled {
+                if let Some(act) = build_auto_action(panel, id, entry.node) {
+                    pool.push(act);
+                }
+            }
+        }
+        let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
+        let mut seq = Vec::with_capacity(rcount);
+        if !pool.is_empty() {
+            for _ in 0..rcount {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let idx = (rng as usize) % pool.len();
+                seq.push(pool[idx].clone());
+            }
+        }
+        seq
+    } else if actions.is_empty() || actions.iter().any(|a| a == "all") {
+        let mut auto = Vec::new();
+        for (panel, id, entry) in &ordered_interactive {
+            if !entry.node.visible || !entry.node.enabled {
+                continue;
+            }
+            if let Some(act) = build_auto_action(panel, id, entry.node) {
+                auto.push(act);
+            }
+        }
+        auto
+    } else {
+        actions.iter().map(|a| (None, a.clone())).collect()
+    };
 
     let mut results = Vec::new();
     let mut passed = 0usize;
@@ -486,14 +850,13 @@ pub fn run_ui_simulation(
             Some((id, val)) => (id.trim(), Some(val)),
             None => (rest.trim(), None),
         };
-        // Support `PanelName#widget_id` or bare `widget_id`
         let (explicit_panel, target_id) = match target_spec.split_once('#') {
             Some((p, id)) => (Some(p.to_string()), id),
             None => (scoped_panel.clone(), target_spec),
         };
 
         let resolved = if let Some(ref p) = explicit_panel {
-            by_scoped.get(&(p.clone(), target_id.to_string())).map(|&n| (p.clone(), n))
+            by_scoped.get(&(p.clone(), target_id.to_string())).map(|&e| (p.clone(), e))
         } else if let Some(cands) = by_bare.get(target_id) {
             cands
                 .iter()
@@ -504,7 +867,7 @@ pub fn run_ui_simulation(
             None
         };
 
-        let Some((panel_name, node)) = resolved else {
+        let Some((panel_name, entry)) = resolved else {
             failed += 1;
             results.push(UiActionResult {
                 action: kind.to_string(),
@@ -518,6 +881,7 @@ pub fn run_ui_simulation(
             });
             continue;
         };
+        let node = entry.node;
 
         // Strict visibility & enabled check (including inherited hidden/disabled parents!)
         if !node.visible || !node.enabled {
@@ -553,10 +917,32 @@ pub fn run_ui_simulation(
             continue;
         }
 
-        let state_key = prop_of(node, "key")
-            .or_else(|| prop_of(node, "bind"))
-            .unwrap_or(target_id)
-            .to_string();
+        // Viewport reachability check: reject clicking off-screen controls not inside a `scroll` container (Fixes #39!)
+        if !entry.inside_scroll {
+            if let Some(&(vp_w, vp_h)) = panel_bounds.get(&panel_name) {
+                let off_x = node.rect.x + node.rect.w <= 0 || node.rect.x >= vp_w;
+                let off_y = node.rect.y + node.rect.h <= 0 || node.rect.y >= vp_h;
+                if off_x || off_y {
+                    failed += 1;
+                    results.push(UiActionResult {
+                        action: kind.to_string(),
+                        target_id: target_id.to_string(),
+                        ok: false,
+                        panel: panel_name,
+                        triggered_handler: None,
+                        navigated_to: None,
+                        state_change: None,
+                        detail: format!(
+                            "Widget '{}' at ({},{}) is outside viewport ({}x{}) and not inside a scroll container",
+                            target_id, node.rect.x, node.rect.y, vp_w, vp_h
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let state_key = scoped_state_key(&panel_name, target_id, node);
 
         match kind {
             "click" => {
@@ -578,6 +964,45 @@ pub fn run_ui_simulation(
                     .or_else(|| prop_of(node, "on_select"))
                     .or_else(|| prop_of(node, "action"));
                 let route = prop_of(node, "route");
+
+                if handler.is_none() && route.is_none() {
+                    failed += 1;
+                    results.push(UiActionResult {
+                        action: "click".to_string(),
+                        target_id: target_id.to_string(),
+                        ok: false,
+                        panel: panel_name,
+                        triggered_handler: None,
+                        navigated_to: None,
+                        state_change: None,
+                        detail: "Dead button: no on_click, action, or route attached".to_string(),
+                    });
+                    continue;
+                }
+
+                // Execute `on_click` handler FIRST even when `route:` is also present (Fixes #32!)
+                if let Some(h) = handler {
+                    let is_action_token = prop_of(node, "action").is_some()
+                        && prop_of(node, "on_click").is_none()
+                        && !exec_env.fns.contains_key(h);
+                    if !is_action_token {
+                        if let Err(err) = exec_env.run_handler(h) {
+                            failed += 1;
+                            results.push(UiActionResult {
+                                action: "click".to_string(),
+                                target_id: target_id.to_string(),
+                                ok: false,
+                                panel: panel_name,
+                                triggered_handler: Some(h.to_string()),
+                                navigated_to: None,
+                                state_change: None,
+                                detail: format!("Handler '{}' failed on click: {}", h, err),
+                            });
+                            continue;
+                        }
+                    }
+                }
+
                 if let Some(r) = route {
                     if known_targets.contains(r) {
                         current_screen = r.to_string();
@@ -599,60 +1024,26 @@ pub fn run_ui_simulation(
                             target_id: target_id.to_string(),
                             ok: false,
                             panel: panel_name,
-                            triggered_handler: None,
+                            triggered_handler: handler.map(|s| s.to_string()),
                             navigated_to: Some(r.to_string()),
                             state_change: None,
                             detail: format!("Broken route '{}': target screen/panel does not exist", r),
                         });
                     }
                 } else if let Some(h) = handler {
-                    let exec_res = if prop_of(node, "action").is_some() && !exec_env.fns.contains_key(h) {
-                        Ok(())
-                    } else {
-                        exec_env.run_handler(h)
-                    };
-                    match exec_res {
-                        Ok(()) => {
-                            passed += 1;
-                            results.push(UiActionResult {
-                                action: "click".to_string(),
-                                target_id: target_id.to_string(),
-                                ok: true,
-                                panel: panel_name,
-                                triggered_handler: Some(h.to_string()),
-                                navigated_to: None,
-                                state_change: None,
-                                detail: format!(
-                                    "Clicked '{}' ({}x{} @{},{}) -> executed handler '{}' cleanly",
-                                    target_id, node.rect.w, node.rect.h, node.rect.x, node.rect.y, h
-                                ),
-                            });
-                        }
-                        Err(err) => {
-                            failed += 1;
-                            results.push(UiActionResult {
-                                action: "click".to_string(),
-                                target_id: target_id.to_string(),
-                                ok: false,
-                                panel: panel_name,
-                                triggered_handler: Some(h.to_string()),
-                                navigated_to: None,
-                                state_change: None,
-                                detail: format!("Handler '{}' failed on click: {}", h, err),
-                            });
-                        }
-                    }
-                } else {
-                    failed += 1;
+                    passed += 1;
                     results.push(UiActionResult {
                         action: "click".to_string(),
                         target_id: target_id.to_string(),
-                        ok: false,
+                        ok: true,
                         panel: panel_name,
-                        triggered_handler: None,
+                        triggered_handler: Some(h.to_string()),
                         navigated_to: None,
                         state_change: None,
-                        detail: "Dead button: no on_click, action, or route attached".to_string(),
+                        detail: format!(
+                            "Clicked '{}' ({}x{} @{},{}) -> executed handler '{}' cleanly",
+                            target_id, node.rect.w, node.rect.h, node.rect.x, node.rect.y, h
+                        ),
                     });
                 }
             }
@@ -672,7 +1063,6 @@ pub fn run_ui_simulation(
                     continue;
                 }
                 let h = prop_of(node, "on_change").map(|s| s.to_string());
-                // Execute handler FIRST before mutating state (atomic rollback on failure!)
                 if let Some(ref hname) = h {
                     if let Err(err) = exec_env.run_handler(hname) {
                         failed += 1;
@@ -733,8 +1123,7 @@ pub fn run_ui_simulation(
                     });
                     continue;
                 };
-                let parsed_v = raw_v.trim().parse::<f64>();
-                let target_v = match parsed_v {
+                let target_v = match raw_v.trim().parse::<f64>() {
                     Ok(v) if v.is_finite() => v,
                     _ => {
                         failed += 1;
@@ -754,7 +1143,7 @@ pub fn run_ui_simulation(
                 let lo: f64 = prop_of(node, "min").and_then(|s| s.parse().ok()).unwrap_or(0.0);
                 let hi: f64 = prop_of(node, "max").and_then(|s| s.parse().ok()).unwrap_or(100.0);
                 let step: Option<f64> = prop_of(node, "step").and_then(|s| s.parse().ok());
-                if lo >= hi || target_v < lo || target_v > hi {
+                if !lo.is_finite() || !hi.is_finite() || lo >= hi || target_v < lo || target_v > hi {
                     failed += 1;
                     results.push(UiActionResult {
                         action: "slide".to_string(),
@@ -769,7 +1158,7 @@ pub fn run_ui_simulation(
                     continue;
                 }
                 if let Some(st) = step {
-                    if st <= 0.0 {
+                    if !st.is_finite() || st <= 0.0 {
                         failed += 1;
                         results.push(UiActionResult {
                             action: "slide".to_string(),

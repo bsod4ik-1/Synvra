@@ -172,16 +172,21 @@ fn is_valid_hex_color(s: &str) -> bool {
     }
 }
 
-/// Computes WCAG 2.1 contrast ratio between two colors (returns None if transparent).
-fn wcag_contrast_ratio(c1: &str, c2: &str) -> Option<f64> {
-    if c1.eq_ignore_ascii_case("transparent") || c2.eq_ignore_ascii_case("transparent") {
+/// Computes WCAG 2.1 contrast ratio AFTER true alpha compositing of `fg` (and `fg_opacity`) over `bg`! (Fixes #45!)
+fn wcag_contrast_ratio(bg_str: &str, fg_str: &str, fg_opacity: f64) -> Option<f64> {
+    if bg_str.eq_ignore_ascii_case("transparent") {
         return None;
     }
-    let (r1, g1, b1, a1) = render::parse_color_rgba(c1, (18, 19, 22, 255));
-    let (r2, g2, b2, a2) = render::parse_color_rgba(c2, (255, 255, 255, 255));
-    if a1 == 0 || a2 == 0 {
+    let (br, bg, bb, ba) = render::parse_color_rgba(bg_str, (18, 19, 22, 255));
+    if ba == 0 {
         return None;
     }
+    let (fr, fg_g, fb, fa_raw) = render::parse_color_rgba(fg_str, (255, 255, 255, 255));
+    let alpha = ((fa_raw as f64) / 255.0) * fg_opacity.clamp(0.0, 1.0);
+    // Composite foreground onto opaque background
+    let er = (fr as f64 * alpha + br as f64 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+    let eg = (fg_g as f64 * alpha + bg as f64 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+    let eb = (fb as f64 * alpha + bb as f64 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
     let lum = |r: u8, g: u8, b: u8| -> f64 {
         let ch = |v: u8| -> f64 {
             let s = (v as f64) / 255.0;
@@ -193,8 +198,8 @@ fn wcag_contrast_ratio(c1: &str, c2: &str) -> Option<f64> {
         };
         0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
     };
-    let l1 = lum(r1, g1, b1);
-    let l2 = lum(r2, g2, b2);
+    let l1 = lum(br, bg, bb);
+    let l2 = lum(er, eg, eb);
     let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
     Some((hi + 0.05) / (lo + 0.05))
 }
@@ -325,6 +330,7 @@ pub fn verify_module_ui_with_targets(
         validate_props(
             &decl.name,
             None,
+            None,
             &decl.props,
             &parent_bg,
             known_functions,
@@ -383,6 +389,7 @@ pub fn verify_module_ui_with_targets(
 #[allow(clippy::too_many_arguments)]
 fn validate_props(
     ui_name: &str,
+    widget_kind: Option<&str>,
     widget_id: Option<&str>,
     props: &[UiProp],
     inherited_bg: &str,
@@ -548,13 +555,29 @@ fn validate_props(
         }
     }
 
-    // UI026 + UI032: Real WCAG 2.1 luminance contrast check
+    // UI026 + UI032: Real alpha-composited WCAG 2.1 contrast check (including default #FFFFFF text on custom-bg buttons/labels!)
     let effective_bg = bg_color
         .as_ref()
         .map(|(c, _, _)| c.as_str())
         .unwrap_or(inherited_bg);
-    if let Some((ref fg, fl, fc)) = fg_color {
-        if let Some(ratio) = wcag_contrast_ratio(effective_bg, fg) {
+    let fg_opacity = get_prop(props, "opacity")
+        .and_then(|p| expr_as_f64(&p.value))
+        .unwrap_or(1.0);
+    let has_text_surface = matches!(
+        widget_kind,
+        Some("button" | "icon_button" | "fab" | "menu_item" | "header" | "text" | "label" | "subtitle")
+    );
+    let effective_fg: Option<(String, usize, usize)> = if let Some(ref f) = fg_color {
+        Some(f.clone())
+    } else if has_text_surface && bg_color.is_some() {
+        let (_, bl, bc) = bg_color.as_ref().unwrap();
+        Some(("#FFFFFF".to_string(), *bl, *bc))
+    } else {
+        None
+    };
+
+    if let Some((ref fg, fl, fc)) = effective_fg {
+        if let Some(ratio) = wcag_contrast_ratio(effective_bg, fg, fg_opacity) {
             if ratio < 1.05 {
                 diags.push(UiDiagnostic {
                     severity: UiSeverity::Warning,
@@ -563,7 +586,7 @@ fn validate_props(
                     line: fl,
                     col: fc,
                     message: format!(
-                        "Background ('{}') and text color ('{}') are identical (contrast {:.2}:1) — text will be invisible",
+                        "Background ('{}') and composited text color ('{}') are nearly identical (contrast {:.2}:1) — text will be invisible",
                         effective_bg, fg, ratio
                     ),
                     hint: Some("Choose contrasting background and text colors (WCAG AA >= 4.5:1).".to_string()),
@@ -577,10 +600,10 @@ fn validate_props(
                     line: fl,
                     col: fc,
                     message: format!(
-                        "Low WCAG text contrast {:.2}:1 between '{}' and '{}' (minimum 4.5:1)",
-                        ratio, fg, effective_bg
+                        "Low WCAG text contrast {:.2}:1 between '{}' (opacity {:.2}) and '{}' (minimum 4.5:1)",
+                        ratio, fg, fg_opacity, effective_bg
                     ),
-                    hint: Some("Increase lightness difference between foreground and background colors.".to_string()),
+                    hint: Some("Increase lightness/opacity difference between foreground and background colors.".to_string()),
                     widget_id: wid,
                 });
             }
@@ -668,6 +691,7 @@ fn verify_node(
 
     validate_props(
         ui_name,
+        Some(node.widget.as_str()),
         wid.as_deref(),
         &node.props,
         &cur_bg,
@@ -971,9 +995,13 @@ pub fn compute_layout_for_viewport(
     let mut cursor_y = TOP_BAR_HEIGHT + pad;
     let mut children = Vec::new();
     for child in &decl.children {
+        let c_margin = get_prop(&child.props, "margin")
+            .and_then(|p| expr_as_i32(&p.value))
+            .unwrap_or(0)
+            .max(0);
         let laid = layout_node(child, pad, cursor_y, inner_w, true, true);
         if laid.visible {
-            cursor_y += laid.rect.h + gap;
+            cursor_y += laid.rect.h + c_margin * 2 + gap;
         }
         children.push(laid);
     }
@@ -1036,11 +1064,16 @@ fn layout_node(
         let mut cx = x + pad;
         let mut max_h = default_widget_height(&node.widget);
         for c in &node.children {
+            let c_margin = get_prop(&c.props, "margin")
+                .and_then(|p| expr_as_i32(&p.value))
+                .unwrap_or(0)
+                .max(0);
             let laid = layout_node(c, cx, y + pad, child_w, visible, enabled);
             if laid.visible {
-                cx += laid.rect.w + gap;
-                if laid.rect.h > max_h {
-                    max_h = laid.rect.h;
+                cx += laid.rect.w + c_margin * 2 + gap;
+                let total_h = laid.rect.h + c_margin * 2;
+                if total_h > max_h {
+                    max_h = total_h;
                 }
             }
             children.push(laid);
@@ -1057,11 +1090,16 @@ fn layout_node(
         let mut col_idx = 0i32;
         let mut row_h = 0i32;
         for c in &node.children {
+            let c_margin = get_prop(&c.props, "margin")
+                .and_then(|p| expr_as_i32(&p.value))
+                .unwrap_or(0)
+                .max(0);
             let cx = x + pad + col_idx * (cell_w + gap);
             let laid = layout_node(c, cx, cy, cell_w, visible, enabled);
             if laid.visible {
-                if laid.rect.h > row_h {
-                    row_h = laid.rect.h;
+                let total_h = laid.rect.h + c_margin * 2;
+                if total_h > row_h {
+                    row_h = total_h;
                 }
                 col_idx += 1;
                 if col_idx >= cols {
@@ -1084,9 +1122,13 @@ fn layout_node(
         let title_offset = if get_prop(&node.props, "title").is_some() { 26 } else { 0 };
         let mut cy = y + pad + title_offset;
         for c in &node.children {
+            let c_margin = get_prop(&c.props, "margin")
+                .and_then(|p| expr_as_i32(&p.value))
+                .unwrap_or(0)
+                .max(0);
             let laid = layout_node(c, x + pad, cy, inner_w, visible, enabled);
             if laid.visible {
-                cy += laid.rect.h + gap;
+                cy += laid.rect.h + c_margin * 2 + gap;
             }
             children.push(laid);
         }

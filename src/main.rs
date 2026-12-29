@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 
 use ast::{ContractPolicy, Expr, FunctionDef, Literal, Module, Stmt, StringPart};
-use checker::BorrowChecker;
+use checker::{BorrowChecker, SharedModuleSymbols};
 use codegen::Codegen;
 use lexer::Lexer;
 use parser::Parser as SynvraParser;
@@ -37,6 +37,25 @@ fn parse_contract_policy(mode: &str) -> Result<ContractPolicy, String> {
         "ignore" | "off" => Ok(ContractPolicy::Ignore),
         other => Err(format!(
             "Unknown contract policy '{}'. Expected one of: enforce, observe, guard, quick, ignore",
+            other
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildTarget {
+    Dex,
+    Bundle,
+    Native,
+}
+
+fn parse_build_target(t: &str) -> Result<BuildTarget, String> {
+    match t.to_ascii_lowercase().as_str() {
+        "dex" => Ok(BuildTarget::Dex),
+        "bundle" | "synpkg" => Ok(BuildTarget::Bundle),
+        "native" | "exe" => Ok(BuildTarget::Native),
+        other => Err(format!(
+            "Unknown build target '{}'. Expected one of: dex, bundle, native",
             other
         )),
     }
@@ -106,7 +125,10 @@ enum Commands {
         /// Check compatibility for a specific target backend (dex or native)
         #[arg(long)]
         target: Option<String>,
-        /// Print per-pass timing breakdown
+        /// Check compatibility across ALL backends (DEX + Native AOT) simultaneously
+        #[arg(long, default_value_t = false)]
+        all_targets: bool,
+        /// Print per-pass timing breakdown (including PNG/I/O)
         #[arg(long, default_value_t = false)]
         profile: bool,
     },
@@ -133,6 +155,12 @@ enum Commands {
         /// Device preset(s): default (declared size) or all (phone 360x800, tablet 768x1024, landscape 800x360)
         #[arg(long, default_value = "default")]
         devices: String,
+        /// Run N deterministic randomized fuzz actions across interactive widgets
+        #[arg(long)]
+        random_actions: Option<usize>,
+        /// Seed for `--random-actions` deterministic fuzzing
+        #[arg(long, default_value_t = 12345)]
+        seed: u64,
         /// Emit machine-readable JSON report
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -176,7 +204,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_preview: bool,
     },
-    /// Execute unit test blocks defined with `test "name":` in .syn files (Native AOT execution + DEX verification)
+    /// Execute unit test blocks defined with `test "name":` in .syn files (isolated Native AOT execution + DEX verification)
     Test {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
@@ -190,6 +218,12 @@ enum Commands {
         /// Contract evaluation policy: enforce (default), observe, guard, quick, ignore
         #[arg(long, default_value = "enforce")]
         contracts: String,
+        /// Fail if any test is compile-only instead of genuinely executed
+        #[arg(long, default_value_t = false)]
+        require_execution: bool,
+        /// Require both DEX compilation and Native AOT execution parity
+        #[arg(long, default_value_t = false)]
+        differential: bool,
     },
     /// Run unified static verification (Lexer, Parser, BorrowChecker, Types, UI) on .syn source file(s)
     Check {
@@ -211,11 +245,16 @@ enum Commands {
     },
     /// Explain a Synvra diagnostic error/warning code (e.g. `synvra explain SAFE002`)
     Explain {
-        /// Diagnostic code (e.g. SAFE002, TYPE001, DEX001, UI032)
+        /// Diagnostic code (e.g. SAFE002, TYPE001, TYPE008, DEX001, DEX002, UI032)
         code: String,
     },
     /// Inspect local toolchain, compilers, cross-compilers, JVM, and SDK environment
     Doctor,
+    /// Inspect or clear `.synvra_cache/` incremental build cache entries
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
     /// Inspect or build native .so libraries (C, C++, Rust, Python C-ext, Rattle, etc.)
     Native {
         #[command(subcommand)]
@@ -239,6 +278,14 @@ enum Commands {
     },
     /// Check GitHub Releases and update the Synvra compiler binary to the latest version
     SelfUpdate,
+}
+
+#[derive(Subcommand)]
+enum CacheCommands {
+    /// Inspect all cached incremental build entries in `.synvra_cache/`
+    Inspect,
+    /// Clear `.synvra_cache/`
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -423,13 +470,10 @@ fn check_source_files(
         out
     };
 
-    for (idx, (path, m)) in paths.iter().zip(modules.iter()).enumerate() {
-        let mut checker = BorrowChecker::with_unused_imports_allowed(allow_unused_imports);
-        for (other_idx, other_mod) in modules.iter().enumerate() {
-            if other_idx != idx {
-                checker.register_module_symbols(other_mod);
-            }
-        }
+    // TRUE O(N) cross-module BorrowChecker via SharedModuleSymbols (zero O(N^2) blowup at 800+ files!)
+    let shared_symbols = SharedModuleSymbols::from_modules(&modules);
+    for (path, m) in paths.iter().zip(modules.iter()) {
+        let mut checker = BorrowChecker::with_shared_symbols(&shared_symbols, allow_unused_imports);
         if let Err(errors) = checker.check_module(m) {
             for err in &errors {
                 eprintln!("Error ({}): {}", path.display(), err);
@@ -445,6 +489,50 @@ fn write_bundle_package(
     dex_bytes: &[u8],
     modules: &[Module],
 ) -> Result<usize, Box<dyn std::error::Error>> {
+    // Pre-validate every referenced native library exists (NEVER silently omit missing .so!)
+    let mut resolved_libs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_entry_names: HashSet<String> = HashSet::new();
+    let mut seen_canon_paths: HashSet<PathBuf> = HashSet::new();
+
+    for m in modules {
+        for lib in &m.native_libs {
+            let Some(resolved) = native::resolve_native_lib_path(&lib.lib_path, m.source_dir.as_deref()) else {
+                return Err(format!(
+                    "FFI005: Native library '{}' (alias '{}') not found on disk for --target bundle",
+                    lib.lib_path, lib.alias
+                )
+                .into());
+            };
+            let canon = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+            if !seen_canon_paths.insert(canon) {
+                continue;
+            }
+            let fname = resolved
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("libnative.so");
+            // Preserve parent directory/ABI or alias to avoid overwriting two different `libfoo.so`!
+            let mut entry_name = if let Some(parent_name) = resolved
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            {
+                if parent_name != "libs" && !parent_name.is_empty() && parent_name != "." {
+                    format!("libs/{}/{}", parent_name, fname)
+                } else {
+                    format!("libs/{}", fname)
+                }
+            } else {
+                format!("libs/{}", fname)
+            };
+            if !seen_entry_names.insert(entry_name.clone()) {
+                entry_name = format!("libs/{}_{}", lib.alias, fname);
+                seen_entry_names.insert(entry_name.clone());
+            }
+            resolved_libs.push((entry_name, resolved));
+        }
+    }
+
     let file = fs::File::create(output)?;
     let mut zip_writer = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
@@ -454,24 +542,11 @@ fn write_bundle_package(
     zip_writer.write_all(dex_bytes)?;
 
     let mut native_count = 0usize;
-    let mut seen_libs = HashSet::new();
-    for m in modules {
-        for lib in &m.native_libs {
-            if let Some(resolved) = native::resolve_native_lib_path(&lib.lib_path, m.source_dir.as_deref()) {
-                let fname = resolved
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("libnative.so");
-                let entry_name = format!("libs/{}", fname);
-                if seen_libs.insert(entry_name.clone()) {
-                    if let Ok(bytes) = fs::read(&resolved) {
-                        zip_writer.start_file(&entry_name, opts)?;
-                        zip_writer.write_all(&bytes)?;
-                        native_count += 1;
-                    }
-                }
-            }
-        }
+    for (entry_name, resolved) in resolved_libs {
+        let bytes = fs::read(&resolved)?;
+        zip_writer.start_file(&entry_name, opts)?;
+        zip_writer.write_all(&bytes)?;
+        native_count += 1;
     }
 
     let manifest = format!(
@@ -487,7 +562,7 @@ fn write_bundle_package(
 }
 
 // ============================================================================
-// Bulletproof Per-Output Incremental Build Cache (Fixes Bugs #25-#35)
+// Bulletproof Per-Output Incremental Build Cache (Tracks files, embeds, missing .so, & output integrity)
 // ============================================================================
 
 struct BuildCacheKey<'a> {
@@ -545,7 +620,6 @@ impl<'a> BuildCacheKey<'a> {
         buf.push_str("|st=");
         buf.push_str(&sorted_stubs.join(";"));
 
-        // Detect newly added/removed android.jar or synvra.kdl in workspace
         for extra in ["android.jar", "libs/android.jar", pkg::MANIFEST_FILENAME] {
             let p = Path::new(extra);
             buf.push_str("|x=");
@@ -569,6 +643,7 @@ impl<'a> BuildCacheKey<'a> {
         let mut cached_meta: Option<&str> = None;
         let mut cached_out: Option<&str> = None;
         let mut tracked_files: Vec<(&str, &str)> = Vec::new();
+        let mut watched_missing: Vec<&str> = Vec::new();
 
         for line in txt.lines() {
             if let Some(m) = line.strip_prefix("meta ") {
@@ -579,6 +654,8 @@ impl<'a> BuildCacheKey<'a> {
                 if let Some((h, p)) = rest.split_once(' ') {
                     tracked_files.push((h.trim(), p.trim()));
                 }
+            } else if let Some(mp) = line.strip_prefix("missing ") {
+                watched_missing.push(mp.trim());
             }
         }
 
@@ -599,6 +676,13 @@ impl<'a> BuildCacheKey<'a> {
             return false;
         }
 
+        // If a previously-absent .so or asset now exists, invalidate immediately!
+        for mp in watched_missing {
+            if Path::new(mp).exists() {
+                return false;
+            }
+        }
+
         for (expected_hash, path_str) in tracked_files {
             let Ok(bytes) = fs::read(path_str) else {
                 return false;
@@ -611,7 +695,7 @@ impl<'a> BuildCacheKey<'a> {
         true
     }
 
-    fn write_entry(&self, tracked_paths: &[PathBuf]) {
+    fn write_entry(&self, tracked_paths: &[PathBuf], missing_paths: &[PathBuf]) {
         let Ok(out_bytes) = fs::read(self.output) else {
             return;
         };
@@ -639,12 +723,23 @@ impl<'a> BuildCacheKey<'a> {
 
         let mut content = String::new();
         content.push_str(&format!("meta {}\n", self.meta_fingerprint()));
+        content.push_str(&format!("target {}\n", self.target));
+        content.push_str(&format!("output {}\n", self.output.display()));
         content.push_str(&format!("out {}\n", out_hash));
         for p in unique {
             if let Ok(bytes) = fs::read(&p) {
                 let h = format!("{:016x}", verifier::fnv1a_64(&bytes));
                 content.push_str(&format!("file {} {}\n", h, p.display()));
             }
+        }
+        let mut unique_missing: BTreeSet<PathBuf> = BTreeSet::new();
+        for mp in missing_paths {
+            if !mp.exists() {
+                unique_missing.insert(mp.clone());
+            }
+        }
+        for mp in unique_missing {
+            content.push_str(&format!("missing {}\n", mp.display()));
         }
 
         let cache_path = self.cache_file_path();
@@ -660,22 +755,34 @@ fn collect_all_tracked_deps(
     all_stubs: &[PathBuf],
     dep_paths: &[PathBuf],
     manifest_path: Option<&Path>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut tracked = Vec::new();
+    let mut missing = Vec::new();
     tracked.extend(all_stubs.iter().cloned());
     tracked.extend(dep_paths.iter().cloned());
     if let Some(mp) = manifest_path {
         tracked.push(mp.to_path_buf());
     }
     for m in modules {
-        tracked.extend(verifier::collect_embed_paths(m, m.source_dir.as_deref()));
+        for ep in verifier::collect_embed_paths(m, m.source_dir.as_deref()) {
+            if ep.exists() {
+                tracked.push(ep);
+            } else {
+                missing.push(ep);
+            }
+        }
         for lib in &m.native_libs {
             if let Some(resolved) = native::resolve_native_lib_path(&lib.lib_path, m.source_dir.as_deref()) {
                 tracked.push(resolved);
+            } else {
+                missing.push(PathBuf::from(&lib.lib_path));
+                if let Some(dir) = m.source_dir.as_deref() {
+                    missing.push(dir.join(&lib.lib_path));
+                }
             }
         }
     }
-    tracked
+    (tracked, missing)
 }
 
 fn make_test_fn(name: String, body: Vec<Stmt>) -> FunctionDef {
@@ -721,8 +828,13 @@ fn build_native_test_runner_modules(
         let pass_marker = format!("__SYNVRA_TEST_PASS__:{}", idx);
         let fail_prefix = format!("__SYNVRA_TEST_FAIL__:{}:", idx);
 
+        // Reset globals/init BEFORE every single test for 100% test isolation (Fixes #21!)
         main_body.push(Stmt::TryCatch {
             try_body: vec![
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("__synvra_reset_globals".to_string())),
+                    args: vec![],
+                }),
                 Stmt::Expr(Expr::Call {
                     callee: Box::new(Expr::Ident(fn_name)),
                     args: vec![],
@@ -783,6 +895,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             incremental,
         } => {
             let start = std::time::Instant::now();
+            let build_target = parse_build_target(&target)?;
             let inputs = expand_inputs(&inputs);
             if inputs.is_empty() {
                 return Err("No .syn / .synvra input files found".into());
@@ -817,6 +930,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let contract_policy = parse_contract_policy(&contracts)?;
             let mut modules = check_source_files(&inputs, allow_unused_imports)?;
 
+            // Build/Verify static safety parity (zero-reparse O(N) check: catches SAFE001/SAFE002/FLOW005/DEX001/DEX002!)
+            let safety_errs = verifier::check_parsed_modules_safety(&inputs, &modules);
+            if !safety_errs.is_empty() {
+                for d in &safety_errs {
+                    eprintln!("Error [{}] ({}:{}): {}", d.code, d.file, d.line, d.message);
+                }
+                return Err(format!(
+                    "Build aborted: {} static safety error(s) detected",
+                    safety_errs.len()
+                )
+                .into());
+            }
+
             // Run instant UI verification before codegen so UI bugs never silently slip into DEX/Native
             let known_fns = ui::collect_known_functions(&modules);
             let known_ui_targets = ui::collect_known_ui_targets(&modules);
@@ -844,7 +970,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Native AOT standalone executable target (`--target native`)
-            if target.eq_ignore_ascii_case("native") || target.eq_ignore_ascii_case("exe") {
+            if build_target == BuildTarget::Native {
                 native_aot::compile_native_executable(
                     &modules,
                     &output,
@@ -853,8 +979,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     true,
                 )?;
                 if incremental {
-                    let tracked = collect_all_tracked_deps(&modules, &stubs, &[], None);
-                    cache_key.write_entry(&tracked);
+                    let (tracked, missing) = collect_all_tracked_deps(&modules, &stubs, &[], None);
+                    cache_key.write_entry(&tracked, &missing);
                 }
                 println!(
                     "Compiled {} -> native executable {} in {:.2?}",
@@ -882,7 +1008,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Automatically resolve dependencies from synvra.kdl if present
+            // Automatically resolve dependencies from synvra.kdl (report invalid manifests instead of ignoring!)
             let manifest_path = if Path::new(pkg::MANIFEST_FILENAME).exists() {
                 Some(PathBuf::from(pkg::MANIFEST_FILENAME))
             } else if let Some(parent) = inputs.first().and_then(|p| p.parent()) {
@@ -898,16 +1024,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut dep_paths = Vec::new();
             if let Some(ref mp) = manifest_path {
-                if let Ok(manifest) = pkg::SynvraManifest::from_file(mp) {
-                    let cache = pkg::GlobalCache::new();
-                    if let Ok(dep_sources) = cache.resolve_dependencies(mp, &manifest) {
-                        for (_qual_name, dep_path) in dep_sources {
-                            dep_paths.push(dep_path.clone());
-                            if let Ok(mut dep_mod) = check_source_file(&dep_path, true) {
-                                dep_mod.is_library = true;
-                                modules.push(dep_mod);
-                            }
-                        }
+                let manifest = pkg::SynvraManifest::from_file(mp)
+                    .map_err(|e| format!("Invalid {}: {}", mp.display(), e))?;
+                let cache = pkg::GlobalCache::new();
+                if let Ok(dep_sources) = cache.resolve_dependencies(mp, &manifest) {
+                    for (_qual_name, dep_path) in dep_sources {
+                        dep_paths.push(dep_path.clone());
+                        let mut dep_mod = check_source_file(&dep_path, true)?;
+                        dep_mod.is_library = true;
+                        modules.push(dep_mod);
                     }
                 }
             }
@@ -917,7 +1042,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let dex_builder = codegen.compile_modules(&modules)?;
             let dex_bytes = dex_builder.build()?;
 
-            if target.eq_ignore_ascii_case("bundle") {
+            if build_target == BuildTarget::Bundle {
                 let bundled_libs = write_bundle_package(&output, &dex_bytes, &modules)?;
                 println!(
                     "Bundled {} -> {} (DEX {} bytes, {} native .so lib(s)) in {:.2?}",
@@ -944,13 +1069,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if incremental {
-                let tracked = collect_all_tracked_deps(
+                let (tracked, missing) = collect_all_tracked_deps(
                     &modules,
                     &all_stubs,
                     &dep_paths,
                     manifest_path.as_deref(),
                 );
-                cache_key.write_entry(&tracked);
+                cache_key.write_entry(&tracked, &missing);
             }
         }
         Commands::Verify {
@@ -961,6 +1086,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             strict,
             no_preview,
             target,
+            all_targets,
             profile,
         } => {
             let expanded = expand_inputs(&inputs);
@@ -972,9 +1098,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 strict,
                 no_preview,
                 target,
+                all_targets,
                 profile,
             };
-            let report = verifier::verify_files(&expanded, &stubs, &opts);
+            let mut report = verifier::verify_files(&expanded, &stubs, &opts);
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Err(e) = report.write_live_artifacts(&workspace_root, no_preview) {
                 eprintln!("[synvra verify warning] {}", e);
@@ -1008,11 +1135,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 strict: false,
                 no_preview: true,
                 target: None,
+                all_targets: false,
                 profile: false,
             };
             let report = verifier::verify_files(&expanded, &[], &opts);
 
-            // Fail cleanly on syntax/parse errors instead of silently returning empty JSON!
             let syntax_errors: Vec<_> = report
                 .diagnostics
                 .iter()
@@ -1090,6 +1217,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             inputs,
             actions,
             devices,
+            random_actions,
+            seed,
             json,
         } => {
             let expanded = expand_inputs(&inputs);
@@ -1114,7 +1243,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut reports = Vec::with_capacity(profiles.len());
             let mut total_failed = 0usize;
             for (dev_label, vp) in profiles {
-                let sim = ui::sim::run_ui_simulation(&modules, &actions, dev_label, vp);
+                let sim = if let Some(rcount) = random_actions {
+                    ui::sim::run_ui_simulation_random(&modules, rcount, seed, dev_label, vp)
+                } else {
+                    ui::sim::run_ui_simulation(&modules, &actions, dev_label, vp)
+                };
                 total_failed += sim.failed;
                 reports.push(sim);
             }
@@ -1205,9 +1338,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     strict: false,
                     no_preview: false,
                     target: None,
+                    all_targets: false,
                     profile: false,
                 };
-                let report = verifier::verify_files(&expanded, &[], &opts);
+                let mut report = verifier::verify_files(&expanded, &[], &opts);
                 let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 if let Err(e) = report.write_live_artifacts(&workspace_root, false) {
                     eprintln!("[synvra fix warning] {}", e);
@@ -1259,6 +1393,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 strict,
                 no_preview,
                 target: None,
+                all_targets: false,
                 profile: false,
             };
             verifier::watch_directory(&dir, &stubs, &opts)?;
@@ -1268,6 +1403,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             stubs,
             filter,
             contracts,
+            require_execution,
+            differential,
         } => {
             let contract_policy = parse_contract_policy(&contracts)?;
             let start = std::time::Instant::now();
@@ -1316,7 +1453,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let builder = cg.compile_modules(&dex_modules)?;
             let _dex = builder.build()?;
 
-            // Step 2: Actually EXECUTE every test via Native AOT shared runner (fixes Audit Bug #1!)
+            // Step 2: Execute every test via isolated Native AOT shared runner (Fixes #19, #20, #21!)
             let test_pairs: Vec<(String, Vec<Stmt>)> = selected_tests
                 .iter()
                 .map(|(_, n, b)| (n.clone(), b.clone()))
@@ -1333,6 +1470,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut passed_tests = 0usize;
             let mut failed_tests = 0usize;
+            let mut compile_only_tests = 0usize;
             let mut results: BTreeMap<usize, Result<(), String>> = BTreeMap::new();
 
             match native_aot::compile_native_executable_ex(
@@ -1370,9 +1508,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 println!("ok");
                                 passed_tests += 1;
                             }
-                            Some(Err(msg)) if msg.contains("AOT001") => {
-                                println!("ok (dex-compiled; JVM-only API)");
-                                passed_tests += 1;
+                            // Only trust compiler-internal stub marker (NEVER user assertion text containing "AOT001"!)
+                            Some(Err(msg)) if msg.starts_with(native_aot::INTERNAL_JVM_STUB_MARKER) => {
+                                println!("COMPILE_ONLY (JVM-only API; not executed on host)");
+                                compile_only_tests += 1;
                             }
                             Some(Err(msg)) => {
                                 println!("FAILED ({})", msg);
@@ -1391,7 +1530,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(batch_err) => {
-                    // If a batch contained one Android-JVM-only test, run each test individually so all portable tests still execute!
                     for (idx, (_, tname, tbody)) in selected_tests.iter().enumerate() {
                         print!("test \"{}\" ... ", tname);
                         let single_mods = build_native_test_runner_modules(
@@ -1418,18 +1556,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     .lines()
                                     .find_map(|l| l.strip_prefix("__SYNVRA_TEST_FAIL__:0:"))
                                 {
-                                    println!("FAILED ({})", fail_line.trim());
-                                    failed_tests += 1;
+                                    let msg = fail_line.trim();
+                                    if msg.starts_with(native_aot::INTERNAL_JVM_STUB_MARKER) {
+                                        println!("COMPILE_ONLY (JVM-only API; not executed on host)");
+                                        compile_only_tests += 1;
+                                    } else {
+                                        println!("FAILED ({})", msg);
+                                        failed_tests += 1;
+                                    }
                                 } else {
                                     let stderr = String::from_utf8_lossy(&output.stderr);
                                     println!("FAILED ({})", stderr.trim());
                                     failed_tests += 1;
                                 }
                             }
-                            Err(e) if e.contains("AOT001") => {
-                                // Android JVM API test: verified via DEX bytecode compilation above
-                                println!("ok (dex-compiled; JVM-only API)");
-                                passed_tests += 1;
+                            Err(e) if e.starts_with("AOT001:") => {
+                                println!("COMPILE_ONLY (JVM-only API; not executed on host)");
+                                compile_only_tests += 1;
                             }
                             Err(e) => {
                                 println!("FAILED (native test runner error: {}; batch: {})", e, batch_err);
@@ -1440,18 +1583,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if failed_tests > 0 {
+            let must_exec = require_execution || differential;
+            if failed_tests > 0 || (must_exec && compile_only_tests > 0) {
                 println!(
-                    "\ntest result: FAILED. {} passed; {} failed (finished in {:.2?})",
+                    "\ntest result: FAILED. {} passed; {} failed; {} compile-only (finished in {:.2?})",
                     passed_tests,
                     failed_tests,
+                    compile_only_tests,
                     start.elapsed()
                 );
-                return Err(format!("{} test(s) failed", failed_tests).into());
+                if failed_tests > 0 {
+                    return Err(format!("{} test(s) failed", failed_tests).into());
+                } else {
+                    return Err(format!(
+                        "{} test(s) were compile-only (--require-execution / --differential forbids unexecuted tests)",
+                        compile_only_tests
+                    )
+                    .into());
+                }
             } else {
                 println!(
-                    "\ntest result: ok. {} passed; 0 failed (finished in {:.2?})",
+                    "\ntest result: ok. {} passed; 0 failed; {} compile-only (finished in {:.2?})",
                     passed_tests,
+                    compile_only_tests,
                     start.elapsed()
                 );
             }
@@ -1473,9 +1627,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 strict,
                 no_preview: true,
                 target: None,
+                all_targets: false,
                 profile: false,
             };
-            let report = verifier::verify_files(&expanded, &[], &opts);
+            let mut report = verifier::verify_files(&expanded, &[], &opts);
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Err(e) = report.write_live_artifacts(&workspace_root, true) {
                 eprintln!("[synvra check warning] {}", e);
@@ -1502,6 +1657,52 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Doctor => {
             print!("{}", verifier::run_doctor());
         }
+        Commands::Cache { action } => match action {
+            CacheCommands::Inspect => {
+                let cache_dir = Path::new(".synvra_cache");
+                if !cache_dir.exists() {
+                    println!("No .synvra_cache directory found in current workspace.");
+                } else {
+                    let mut count = 0usize;
+                    if let Ok(entries) = fs::read_dir(cache_dir) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            if let Ok(txt) = fs::read_to_string(&p) {
+                                count += 1;
+                                let mut target = "?";
+                                let mut output = "?";
+                                let mut files = 0usize;
+                                let mut missing = 0usize;
+                                for line in txt.lines() {
+                                    if let Some(t) = line.strip_prefix("target ") { target = t.trim(); }
+                                    else if let Some(o) = line.strip_prefix("output ") { output = o.trim(); }
+                                    else if line.starts_with("file ") { files += 1; }
+                                    else if line.starts_with("missing ") { missing += 1; }
+                                }
+                                println!(
+                                    "  {} -> target={} output={} tracked_files={} missing_watched={}",
+                                    p.display(),
+                                    target,
+                                    output,
+                                    files,
+                                    missing
+                                );
+                            }
+                        }
+                    }
+                    println!("Total cache entries: {}", count);
+                }
+            }
+            CacheCommands::Clear => {
+                let cache_dir = Path::new(".synvra_cache");
+                if cache_dir.exists() {
+                    fs::remove_dir_all(cache_dir)?;
+                    println!("Cleared .synvra_cache/");
+                } else {
+                    println!(".synvra_cache/ does not exist.");
+                }
+            }
+        },
         Commands::Native { action } => match action {
             NativeCommands::Inspect { lib, filter } => {
                 let info = native::inspect_elf_so(&lib)?;

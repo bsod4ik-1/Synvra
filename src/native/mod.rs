@@ -384,33 +384,63 @@ pub fn build_native_library(source: &Path, out_dir: &Path, target: Option<&str>)
     }
 
     if matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx") {
-        let compiler = if ext == "c" {
-            if Command::new("clang").arg("--version").output().is_ok() {
-                "clang"
+        let is_cpp = ext != "c";
+        let (compiler, extra_args): (String, Vec<String>) = if let Some(t) = target {
+            let cross = format!("{}-{}", t, if is_cpp { "g++" } else { "gcc" });
+            if Command::new(&cross).arg("--version").output().is_ok() {
+                (cross, vec![])
             } else {
-                "gcc"
+                let cl = if is_cpp { "clang++" } else { "clang" };
+                if Command::new(cl).arg("--version").output().is_ok() {
+                    (cl.to_string(), vec!["--target".to_string(), t.to_string()])
+                } else {
+                    return Err(format!(
+                        "FFI006: Cross-compiler for target '{}' not found (checked '{}' and '{}'). Install `{}`.",
+                        t, cross, cl, cross
+                    ));
+                }
+            }
+        } else if !is_cpp {
+            if Command::new("clang").arg("--version").output().is_ok() {
+                ("clang".to_string(), vec![])
+            } else {
+                ("gcc".to_string(), vec![])
             }
         } else if Command::new("clang++").arg("--version").output().is_ok() {
-            "clang++"
+            ("clang++".to_string(), vec![])
         } else {
-            "g++"
+            ("g++".to_string(), vec![])
         };
+
         let out_so = out_dir.join(format!("lib{}.so", stem));
-        let mut cmd = Command::new(compiler);
+        let mut cmd = Command::new(&compiler);
         cmd.args(["-shared", "-fPIC", "-O3"])
+            .args(&extra_args)
             .arg(source)
             .arg("-o")
             .arg(&out_so);
-        if let Some(t) = target {
-            if compiler.starts_with("clang") {
-                cmd.args(["--target", t]);
-            }
-        }
         let status = cmd
             .status()
             .map_err(|e| format!("Failed to invoke {}: {}", compiler, e))?;
         if !status.success() {
             return Err(format!("{} failed to compile {}", compiler, source.display()));
+        }
+        // Verify produced ELF architecture matches requested target triple!
+        if let Some(t) = target {
+            if let Ok(elf) = inspect_elf_so(&out_so) {
+                let tl = t.to_ascii_lowercase();
+                let arch_l = elf.arch.to_ascii_lowercase();
+                let mismatch = (tl.contains("aarch64") && !arch_l.contains("aarch64"))
+                    || (tl.contains("x86_64") && !arch_l.contains("x86_64"))
+                    || (tl.contains("riscv64") && !arch_l.contains("riscv64"));
+                if mismatch {
+                    let _ = fs::remove_file(&out_so);
+                    return Err(format!(
+                        "FFI006: Built library architecture '{}' does not match requested target '{}'",
+                        elf.arch, t
+                    ));
+                }
+            }
         }
         return Ok(out_so);
     }

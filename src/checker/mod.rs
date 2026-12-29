@@ -38,7 +38,163 @@ impl Scope {
     }
 }
 
-pub struct BorrowChecker {
+#[derive(Clone, Default)]
+pub struct SharedModuleSymbols {
+    pub types: HashMap<String, TypeDecl>,
+    pub fn_affinities: HashMap<String, ThreadAffinity>,
+    pub fn_deleted: HashMap<String, String>,
+    pub fn_deprecated: HashMap<String, String>,
+    pub fn_return_types: HashMap<String, Type>,
+    pub fn_param_overloads: HashMap<String, Vec<Vec<(String, Type)>>>,
+    pub method_consumes_self: HashMap<(String, String), bool>,
+    pub fn_consume_params: HashMap<String, Vec<bool>>,
+}
+
+impl SharedModuleSymbols {
+    /// Builds cross-module symbol tables ONCE in O(N) time across any number of modules
+    /// (zero O(N^2) loops and zero arbitrary file-count cutoffs!).
+    pub fn from_modules(modules: &[Module]) -> Self {
+        let mut s = Self::default();
+        for m in modules {
+            s.register_module(m);
+        }
+        s
+    }
+
+    pub fn register_module(&mut self, module: &Module) {
+        for td in &module.types {
+            self.types.insert(td.name.clone(), td.clone());
+            for m in &td.methods {
+                self.record_fn_meta(Some(&td.name), m);
+            }
+        }
+        for func in &module.functions {
+            self.record_fn_meta(Some(&module.name), func);
+        }
+        for nlib in &module.native_libs {
+            for nf in &nlib.functions {
+                let q = format!("{}.{}", nlib.alias, nf.name);
+                if nf.return_type != Type::Inferred {
+                    self.fn_return_types.insert(q.clone(), nf.return_type.clone());
+                }
+                let ptypes: Vec<(String, Type)> = nf
+                    .params
+                    .iter()
+                    .map(|p| (p.name.clone(), p.param_type.clone()))
+                    .collect();
+                self.fn_param_overloads.entry(q).or_default().push(ptypes);
+            }
+        }
+    }
+
+    fn record_fn_meta(&mut self, prefix: Option<&str>, func: &FunctionDef) {
+        let keys: Vec<String> = match prefix {
+            Some(p) => vec![format!("{}.{}", p, func.name), func.name.clone()],
+            None => vec![func.name.clone()],
+        };
+        let ptypes: Vec<(String, Type)> = func
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.param_type.clone()))
+            .collect();
+        for k in &keys {
+            if let Some(aff) = func.thread_affinity {
+                self.fn_affinities.insert(k.clone(), aff);
+            }
+            if let Some(ref msg) = func.deleted_reason {
+                self.fn_deleted.insert(k.clone(), msg.clone());
+            }
+            if let Some(ref msg) = func.deprecated_reason {
+                self.fn_deprecated.insert(k.clone(), msg.clone());
+            }
+            let cflags: Vec<bool> = func.params.iter().map(|p| p.is_consume).collect();
+            if cflags.iter().any(|&b| b) {
+                self.fn_consume_params.insert(k.clone(), cflags);
+            }
+            if func.return_type != Type::Inferred {
+                self.fn_return_types.insert(k.clone(), func.return_type.clone());
+            }
+            self.fn_param_overloads
+                .entry(k.clone())
+                .or_default()
+                .push(ptypes.clone());
+        }
+        if let Some(p) = prefix {
+            if func.consumes_self {
+                self.method_consumes_self
+                    .insert((p.to_string(), func.name.clone()), true);
+            }
+        }
+    }
+}
+
+fn normalize_type(ty: &Type) -> &Type {
+    match ty {
+        Type::Ref(inner, _) | Type::ErrorUnion(inner) | Type::TypedErrorUnion(inner, _) => {
+            normalize_type(inner)
+        }
+        other => other,
+    }
+}
+
+fn is_numeric_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8
+            | Type::U8
+            | Type::I16
+            | Type::U16
+            | Type::I32
+            | Type::I64
+            | Type::F32
+            | Type::F64
+    )
+}
+
+fn is_str_type(ty: &Type) -> bool {
+    matches!(ty, Type::Str)
+        || matches!(ty, Type::Custom(s) if s == "String" || s == "str" || s == "CharSequence")
+        || matches!(ty, Type::Class(d) if d == "Ljava/lang/String;" || d == "Ljava/lang/CharSequence;")
+}
+
+pub fn is_type_incompatible(expected: &Type, actual: &Type) -> bool {
+    // Error union functions (`-> !T` or `-> T ! ErrorSet`) validly return `error.Name` sentinels (`Ljava/lang/String;`)
+    if matches!(expected, Type::ErrorUnion(_) | Type::TypedErrorUnion(_, _))
+        && matches!(actual, Type::Class(d) if d == "Ljava/lang/String;")
+    {
+        return false;
+    }
+    let e = normalize_type(expected);
+    let a = normalize_type(actual);
+    if matches!(e, Type::Inferred)
+        || matches!(a, Type::Inferred)
+        || matches!(e, Type::Class(d) if d == "Ljava/lang/Object;")
+        || matches!(a, Type::Class(d) if d == "Ljava/lang/Object;")
+        || matches!(e, Type::Custom(s) if s == "Object" || s == "Any")
+        || matches!(a, Type::Custom(s) if s == "Object" || s == "Any")
+    {
+        return false;
+    }
+    if matches!(e, Type::Void) && !matches!(a, Type::Void) {
+        return true;
+    }
+    if is_numeric_type(e) && (is_str_type(a) || matches!(a, Type::Bool | Type::Array(_))) {
+        return true;
+    }
+    if is_str_type(e) && (is_numeric_type(a) || matches!(a, Type::Bool | Type::Array(_))) {
+        return true;
+    }
+    if matches!(e, Type::Bool) && (is_numeric_type(a) || is_str_type(a) || matches!(a, Type::Array(_))) {
+        return true;
+    }
+    if matches!(e, Type::Array(_)) && (is_numeric_type(a) || is_str_type(a) || matches!(a, Type::Bool)) {
+        return true;
+    }
+    false
+}
+
+pub struct BorrowChecker<'a> {
+    shared: Option<&'a SharedModuleSymbols>,
     scopes: Vec<Scope>,
     types: HashMap<String, TypeDecl>,
     const_bindings: HashSet<String>,
@@ -47,6 +203,7 @@ pub struct BorrowChecker {
     fn_deleted: HashMap<String, String>,
     fn_deprecated: HashMap<String, String>,
     fn_return_types: HashMap<String, Type>,
+    fn_param_overloads: HashMap<String, Vec<Vec<(String, Type)>>>,
     method_consumes_self: HashMap<(String, String), bool>,
     fn_consume_params: HashMap<String, Vec<bool>>,
     current_return_type: Type,
@@ -59,7 +216,7 @@ pub struct BorrowChecker {
     errors: Vec<String>,
 }
 
-impl BorrowChecker {
+impl BorrowChecker<'static> {
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::with_unused_imports_allowed(false)
@@ -67,6 +224,7 @@ impl BorrowChecker {
 
     pub fn with_unused_imports_allowed(allow_unused_imports: bool) -> Self {
         Self {
+            shared: None,
             scopes: vec![Scope::new()],
             types: HashMap::new(),
             const_bindings: HashSet::new(),
@@ -75,6 +233,34 @@ impl BorrowChecker {
             fn_deleted: HashMap::new(),
             fn_deprecated: HashMap::new(),
             fn_return_types: HashMap::new(),
+            fn_param_overloads: HashMap::new(),
+            method_consumes_self: HashMap::new(),
+            fn_consume_params: HashMap::new(),
+            current_return_type: Type::Void,
+            current_thread_affinity: None,
+            in_async_fn: true,
+            in_initializer: false,
+            loop_depth: 0,
+            lock_depth: 0,
+            allow_unused_imports,
+            errors: Vec::new(),
+        }
+    }
+}
+
+impl<'a> BorrowChecker<'a> {
+    pub fn with_shared_symbols(shared: &'a SharedModuleSymbols, allow_unused_imports: bool) -> Self {
+        Self {
+            shared: Some(shared),
+            scopes: vec![Scope::new()],
+            types: HashMap::new(),
+            const_bindings: HashSet::new(),
+            non_volatile_globals: HashSet::new(),
+            fn_affinities: HashMap::new(),
+            fn_deleted: HashMap::new(),
+            fn_deprecated: HashMap::new(),
+            fn_return_types: HashMap::new(),
+            fn_param_overloads: HashMap::new(),
             method_consumes_self: HashMap::new(),
             fn_consume_params: HashMap::new(),
             current_return_type: Type::Void,
@@ -88,16 +274,72 @@ impl BorrowChecker {
         }
     }
 
+    fn lookup_type(&self, name: &str) -> Option<&TypeDecl> {
+        self.types
+            .get(name)
+            .or_else(|| self.shared.and_then(|s| s.types.get(name)))
+    }
+
+    fn lookup_affinity(&self, key: &str) -> Option<ThreadAffinity> {
+        self.fn_affinities
+            .get(key)
+            .copied()
+            .or_else(|| self.shared.and_then(|s| s.fn_affinities.get(key).copied()))
+    }
+
+    fn lookup_deleted(&self, key: &str) -> Option<&str> {
+        self.fn_deleted
+            .get(key)
+            .map(|s| s.as_str())
+            .or_else(|| self.shared.and_then(|s| s.fn_deleted.get(key).map(|v| v.as_str())))
+    }
+
+    fn lookup_deprecated(&self, key: &str) -> Option<&str> {
+        self.fn_deprecated
+            .get(key)
+            .map(|s| s.as_str())
+            .or_else(|| self.shared.and_then(|s| s.fn_deprecated.get(key).map(|v| v.as_str())))
+    }
+
+    fn lookup_return_type(&self, key: &str) -> Option<&Type> {
+        self.fn_return_types
+            .get(key)
+            .or_else(|| self.shared.and_then(|s| s.fn_return_types.get(key)))
+    }
+
+    fn lookup_param_overloads(&self, key: &str) -> Option<&[Vec<(String, Type)>]> {
+        self.fn_param_overloads
+            .get(key)
+            .map(|v| v.as_slice())
+            .or_else(|| self.shared.and_then(|s| s.fn_param_overloads.get(key).map(|v| v.as_slice())))
+    }
+
+    fn lookup_consume_params(&self, key: &str) -> Option<&[bool]> {
+        self.fn_consume_params
+            .get(key)
+            .map(|v| v.as_slice())
+            .or_else(|| self.shared.and_then(|s| s.fn_consume_params.get(key).map(|v| v.as_slice())))
+    }
+
+    fn lookup_consumes_self(&self, tname: &str, method: &str) -> bool {
+        let k = (tname.to_string(), method.to_string());
+        self.method_consumes_self
+            .get(&k)
+            .copied()
+            .or_else(|| self.shared.and_then(|s| s.method_consumes_self.get(&k).copied()))
+            .unwrap_or(false)
+    }
+
     fn is_type_no_gc(&self, ty: &Type) -> bool {
         match ty {
-            Type::Custom(name) => self.types.get(name).map_or(false, |t| t.is_no_gc || t.is_value || t.is_linear),
+            Type::Custom(name) => self.lookup_type(name).map_or(false, |t| t.is_no_gc || t.is_value || t.is_linear),
             _ => false,
         }
     }
 
     fn is_type_linear(&self, ty: &Type) -> bool {
         match ty {
-            Type::Custom(name) => self.types.get(name).map_or(false, |t| t.is_linear),
+            Type::Custom(name) => self.lookup_type(name).map_or(false, |t| t.is_linear),
             _ => false,
         }
     }
@@ -116,8 +358,7 @@ impl BorrowChecker {
             | Type::F64
             | Type::Str => true,
             Type::Custom(name) => self
-                .types
-                .get(name)
+                .lookup_type(name)
                 .map_or(false, |t| t.is_sendable || t.is_value || t.kind == TypeDeclKind::Enum || t.kind == TypeDeclKind::ErrorSet),
             _ => false,
         }
@@ -128,6 +369,11 @@ impl BorrowChecker {
             Some(p) => vec![format!("{}.{}", p, func.name), func.name.clone()],
             None => vec![func.name.clone()],
         };
+        let ptypes: Vec<(String, Type)> = func
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.param_type.clone()))
+            .collect();
         for k in &keys {
             if let Some(aff) = func.thread_affinity {
                 self.fn_affinities.insert(k.clone(), aff);
@@ -145,6 +391,10 @@ impl BorrowChecker {
             if func.return_type != Type::Inferred {
                 self.fn_return_types.insert(k.clone(), func.return_type.clone());
             }
+            self.fn_param_overloads
+                .entry(k.clone())
+                .or_default()
+                .push(ptypes.clone());
         }
         if let Some(p) = prefix {
             if func.consumes_self {
@@ -156,6 +406,7 @@ impl BorrowChecker {
 
     /// Registers types and function/method signatures from another module so cross-module
     /// checks (typed errors, exhaustive enums, linear ownership, `@delete`, concurrency) work seamlessly.
+    #[allow(dead_code)]
     pub fn register_module_symbols(&mut self, module: &Module) {
         for td in &module.types {
             self.types.insert(td.name.clone(), td.clone());
@@ -200,7 +451,16 @@ impl BorrowChecker {
 
         for g in &module.globals {
             self.check_expr(&g.value);
-            let ty = g.var_type.clone().unwrap_or_else(|| self.infer_expr_type(&g.value));
+            let inferred = self.infer_expr_type(&g.value);
+            if let Some(ref exp) = g.var_type {
+                if is_type_incompatible(exp, &inferred) {
+                    self.errors.push(format!(
+                        "TYPE008: Cannot initialize global '{}' of type {:?} with incompatible type {:?}",
+                        g.name, exp, inferred
+                    ));
+                }
+            }
+            let ty = g.var_type.clone().unwrap_or(inferred);
             let is_no_gc = self.is_type_no_gc(&ty);
             self.declare_var(&g.name, ty, is_no_gc);
             if g.is_const {
@@ -542,6 +802,21 @@ impl BorrowChecker {
                     ));
                 }
                 let inferred_type = self.infer_expr_type(value);
+                if let Some(exp) = explicit_type {
+                    if is_type_incompatible(exp, &inferred_type) {
+                        self.errors.push(format!(
+                            "TYPE008: Cannot assign incompatible type {:?} to variable '{}' of type {:?}",
+                            inferred_type, target, exp
+                        ));
+                    }
+                } else if let Some(existing) = self.find_var(target) {
+                    if is_type_incompatible(&existing.var_type, &inferred_type) {
+                        self.errors.push(format!(
+                            "TYPE008: Cannot assign incompatible type {:?} to variable '{}' of type {:?}",
+                            inferred_type, target, existing.var_type
+                        ));
+                    }
+                }
                 let final_type = explicit_type.clone().unwrap_or(inferred_type);
 
                 // Check if right-hand side is a move of a No-GC or linear value
@@ -818,23 +1093,10 @@ impl BorrowChecker {
                     } else {
                         self.check_expr(expr);
                     }
-                    // TYPE001: Basic return type compatibility verification (e.g. reject `return "text"` in `-> i32`)
+                    // TYPE001: Return type compatibility verification (e.g. reject `return "text"` in `-> i32`)
                     let ret_ty = self.current_return_type.clone();
                     let val_ty = self.infer_expr_type(expr);
-                    let incompatible = match (&ret_ty, &val_ty) {
-                        (Type::Void, t) if !matches!(t, Type::Void | Type::Inferred) => true,
-                        (
-                            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool,
-                            Type::Str,
-                        ) => true,
-                        (
-                            Type::Str,
-                            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool,
-                        ) => true,
-                        (Type::Bool, Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::I64 | Type::F32 | Type::F64) => true,
-                        _ => false,
-                    };
-                    if incompatible {
+                    if is_type_incompatible(&ret_ty, &val_ty) {
                         self.errors.push(format!(
                             "TYPE001: Incompatible return type — function declares {:?} but returned {:?}",
                             ret_ty, val_ty
@@ -842,7 +1104,7 @@ impl BorrowChecker {
                     }
                     // Typed error set validation for `-> T ! ErrorSet`
                     if let Type::TypedErrorUnion(_, err_set_name) = self.current_return_type.clone() {
-                        if let Some(err_td) = self.types.get(&err_set_name).cloned() {
+                        if let Some(err_td) = self.lookup_type(&err_set_name).cloned() {
                             if err_td.kind == TypeDeclKind::ErrorSet {
                                 match expr {
                                     Expr::Error(vname) => {
@@ -855,7 +1117,7 @@ impl BorrowChecker {
                                     }
                                     Expr::MemberAccess { object, member } => {
                                         if let Expr::Ident(obj_name) = &**object {
-                                            if let Some(other_td) = self.types.get(obj_name) {
+                                            if let Some(other_td) = self.lookup_type(obj_name) {
                                                 if other_td.kind == TypeDeclKind::ErrorSet {
                                                     if obj_name != &err_set_name {
                                                         self.errors.push(format!(
@@ -910,7 +1172,7 @@ impl BorrowChecker {
                 if !has_else {
                     let subj_ty = self.infer_expr_type(subject);
                     if let Type::Custom(tname) = subj_ty {
-                        if let Some(td) = self.types.get(&tname).cloned() {
+                        if let Some(td) = self.lookup_type(&tname).cloned() {
                             if matches!(td.kind, TypeDeclKind::Enum | TypeDeclKind::ErrorSet) {
                                 let missing: Vec<String> = td
                                     .variants
@@ -1006,7 +1268,7 @@ impl BorrowChecker {
                             // Check if obj_name is a linear variable calling a `consume self` method
                             if let Some(var) = self.find_var(obj_name).cloned() {
                                 if let Type::Custom(tname) = &var.var_type {
-                                    if self.method_consumes_self.get(&(tname.clone(), member.clone())).copied().unwrap_or(false) {
+                                    if self.lookup_consumes_self(tname, member) {
                                         self.consume_var(obj_name, &format!("{}.{}()", obj_name, member));
                                     }
                                     Some(format!("{}.{}", tname, member))
@@ -1023,16 +1285,16 @@ impl BorrowChecker {
                     _ => None,
                 };
                 if let Some(ref key) = call_key {
-                    if let Some(reason) = self.fn_deleted.get(key).cloned() {
+                    if let Some(reason) = self.lookup_deleted(key).map(|s| s.to_string()) {
                         self.errors.push(format!(
                             "Call to deleted function '{}': {}",
                             key, reason
                         ));
                     }
-                    if let Some(reason) = self.fn_deprecated.get(key).cloned() {
+                    if let Some(reason) = self.lookup_deprecated(key).map(|s| s.to_string()) {
                         eprintln!("[synvra warning] Call to deprecated function '{}': {}", key, reason);
                     }
-                    if let Some(target_aff) = self.fn_affinities.get(key).copied() {
+                    if let Some(target_aff) = self.lookup_affinity(key) {
                         if self.current_thread_affinity == Some(ThreadAffinity::Worker)
                             && target_aff == ThreadAffinity::MainThread
                         {
@@ -1051,17 +1313,42 @@ impl BorrowChecker {
                             ));
                         }
                     }
+                    // TYPE009: Check argument types against known function/method signatures
+                    if let Some(overloads) = self.lookup_param_overloads(key).map(|v| v.to_vec()) {
+                        let arg_types: Vec<Type> = args.iter().map(|a| self.infer_expr_type(a)).collect();
+                        let any_compatible = overloads.iter().any(|params| {
+                            args.len() <= params.len()
+                                && arg_types
+                                    .iter()
+                                    .zip(params.iter())
+                                    .all(|(at, (_, pt))| !is_type_incompatible(pt, at))
+                        });
+                        if !any_compatible {
+                            if let Some(params) = overloads.first() {
+                                for (idx, (at, (pname, pt))) in
+                                    arg_types.iter().zip(params.iter()).enumerate()
+                                {
+                                    if is_type_incompatible(pt, at) {
+                                        self.errors.push(format!(
+                                            "TYPE009: Incompatible argument #{} ('{}') in call to '{}': expected {:?}, got {:?}",
+                                            idx + 1, pname, key, pt, at
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 let consume_flags = call_key
                     .as_ref()
-                    .and_then(|k| self.fn_consume_params.get(k).cloned());
+                    .and_then(|k| self.lookup_consume_params(k).map(|v| v.to_vec()));
 
                 // Only check callee ident if it wasn't just consumed by `consume self`
                 let skip_callee_check = matches!(&**callee, Expr::MemberAccess { object, member } if {
                     if let Expr::Ident(obj_name) = &**object {
                         if let Some(var) = self.find_var(obj_name) {
                             if let Type::Custom(tname) = &var.var_type {
-                                self.method_consumes_self.get(&(tname.clone(), member.clone())).copied().unwrap_or(false)
+                                self.lookup_consumes_self(tname, member)
                             } else { false }
                         } else { false }
                     } else { false }
@@ -1286,25 +1573,25 @@ impl BorrowChecker {
             Expr::StringInterp(_) => Type::Str,
             Expr::Call { callee, .. } => {
                 if let Expr::Ident(name) = &**callee {
-                    if self.types.contains_key(name) {
+                    if self.lookup_type(name).is_some() {
                         return Type::Custom(name.clone());
                     }
-                    if let Some(rt) = self.fn_return_types.get(name) {
+                    if let Some(rt) = self.lookup_return_type(name) {
                         return rt.clone();
                     }
                 }
                 if let Expr::MemberAccess { object, member } = &**callee {
                     if let Expr::Ident(mod_name) = &**object {
                         let qual = format!("{}.{}", mod_name, member);
-                        if self.types.contains_key(&qual) {
+                        if self.lookup_type(&qual).is_some() {
                             return Type::Custom(qual);
                         }
-                        if let Some(rt) = self.fn_return_types.get(&qual) {
+                        if let Some(rt) = self.lookup_return_type(&qual) {
                             return rt.clone();
                         }
                     }
                     if let Type::Custom(tname) = self.infer_expr_type(object) {
-                        if let Some(rt) = self.fn_return_types.get(&format!("{}.{}", tname, member)) {
+                        if let Some(rt) = self.lookup_return_type(&format!("{}.{}", tname, member)) {
                             return rt.clone();
                         }
                     }

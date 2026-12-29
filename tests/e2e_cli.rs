@@ -6,31 +6,58 @@ fn synvra_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_synvra"))
 }
 
-fn find_d8_bat() -> Option<PathBuf> {
-    [
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\cmdline-tools\latest\bin\d8.bat",
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\build-tools\34.0.0\d8.bat",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
+fn find_android_tool(name: &str) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for suffix in ["", ".bat", ".exe"] {
+                let cand = dir.join(format!("{}{}", name, suffix));
+                if cand.exists() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(sdk) = std::env::var(env_key) {
+            let bt = PathBuf::from(&sdk).join("build-tools");
+            if let Ok(entries) = fs::read_dir(bt) {
+                for e in entries.flatten() {
+                    for suffix in ["", ".bat", ".exe"] {
+                        let cand = e.path().join(format!("{}{}", name, suffix));
+                        if cand.exists() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_d8_tool() -> Option<PathBuf> {
+    find_android_tool("d8")
+}
+
+fn find_dexdump_tool() -> Option<PathBuf> {
+    find_android_tool("dexdump")
 }
 
 fn verify_dex_with_d8(dex_path: &std::path::Path, out_dir: &std::path::Path) {
-    if let Some(d8_bat) = find_d8_bat() {
+    if let Some(d8) = find_d8_tool() {
         fs::create_dir_all(out_dir).unwrap();
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C"])
-            .arg(&d8_bat)
-            .args(["--min-api", "31", "--output"])
-            .arg(out_dir);
+        let mut cmd = if d8.extension().and_then(|s| s.to_str()) == Some("bat") {
+            let mut c = Command::new("cmd");
+            c.args(["/C"]).arg(&d8);
+            c
+        } else {
+            Command::new(&d8)
+        };
+        cmd.args(["--min-api", "31", "--output"]).arg(out_dir);
         if std::path::Path::new("android.jar").exists() {
             cmd.args(["--lib", "android.jar"]);
         }
-        let d8_out = cmd
-            .arg(dex_path)
-            .output()
-            .expect("Failed to execute d8.bat");
+        let d8_out = cmd.arg(dex_path).output().expect("Failed to execute d8");
         assert!(
             d8_out.status.success(),
             "d8 rejected {}:\n{}",
@@ -44,16 +71,26 @@ fn verify_dex_magic_and_dexdump(dex_path: &std::path::Path) {
     let bytes = fs::read(dex_path).expect("DEX file must exist");
     assert!(bytes.len() > 112, "DEX file too small");
     assert_eq!(&bytes[0..8], b"dex\n039\0", "Invalid DEX v039 magic");
+    let file_size = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]) as usize;
+    assert_eq!(file_size, bytes.len(), "DEX header file_size mismatch");
+    let header_size = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+    assert_eq!(header_size, 0x70, "DEX header_size must be 0x70");
+    let endian_tag = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    assert_eq!(endian_tag, 0x12345678, "Invalid DEX endian tag");
+    let stored_adler = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let (mut s1, mut s2): (u32, u32) = (1, 0);
+    for &b in &bytes[12..] {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    assert_eq!(stored_adler, (s2 << 16) | s1, "DEX Adler-32 checksum corrupted!");
 
-    let dexdump = PathBuf::from(
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\build-tools\34.0.0\dexdump.exe",
-    );
-    if dexdump.exists() {
+    if let Some(dexdump) = find_dexdump_tool() {
         let out = Command::new(&dexdump)
             .args(["-d", "-f"])
             .arg(dex_path)
             .output()
-            .expect("Failed to execute dexdump.exe");
+            .expect("Failed to execute dexdump");
         assert!(
             out.status.success(),
             "dexdump failed on {}:\n{}",
@@ -115,18 +152,11 @@ fn test_borrow_checker_and_sync_await_rejections() {
 
 #[test]
 fn test_bidirectional_java_interop_dex_generation() {
-    let d8_bat = PathBuf::from(
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\build-tools\34.0.0\d8.bat",
-    );
-    if !d8_bat.exists() {
-        return;
-    }
-
     let tmp_dir = std::env::temp_dir().join("synvra_java_interop_test");
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
 
-    // 1. Compile Synvra module directly to DEX
+    // 1. Always compile Synvra module directly to DEX and validate header/checksum
     let synvra_dex = tmp_dir.join("async_interop.dex");
     let status = Command::new(synvra_bin())
         .args(["build", "examples/async_interop.syn", "-o"])
@@ -135,6 +165,10 @@ fn test_bidirectional_java_interop_dex_generation() {
         .expect("synvra build failed");
     assert!(status.success());
     verify_dex_magic_and_dexdump(&synvra_dex);
+
+    let Some(d8_bat) = find_d8_tool() else {
+        return;
+    };
 
     // 2. Compile JavaHost against compile-only stubs representing Synvra's generated classes
     let stub_dir = tmp_dir.join("stubs");
@@ -481,10 +515,7 @@ fn test_blurbgmessage_synvra_build_sstub_apk_and_d8() {
     );
     verify_dex_magic_and_dexdump(&sstub_dex);
     verify_dex_with_d8(&sstub_dex, &tmp_dir.join("d8_sstub"));
-    let dexdump = PathBuf::from(
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\build-tools\34.0.0\dexdump.exe",
-    );
-    if dexdump.exists() {
+    if let Some(dexdump) = find_dexdump_tool() {
         let disasm = Command::new(&dexdump)
             .args(["-d", sstub_dex.to_str().unwrap()])
             .output()
@@ -730,10 +761,7 @@ object Runner:
     verify_dex_magic_and_dexdump(&out_dex);
     verify_dex_with_d8(&out_dex, &tmp_dir.join("d8_modern"));
 
-    let dexdump = PathBuf::from(
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\build-tools\34.0.0\dexdump.exe",
-    );
-    if dexdump.exists() {
+    if let Some(dexdump) = find_dexdump_tool() {
         let disasm = Command::new(&dexdump)
             .args(["-d", out_dex.to_str().unwrap()])
             .output()
@@ -833,11 +861,12 @@ fn main_entry() -> i32:
     verify_dex_magic_and_dexdump(&out_dex);
     verify_dex_with_d8(&out_dex, &app_dir.join("d8_out"));
 
-    // 6. Verify tree-shaking: fast_calc is in DEX, but unused_complex_algorithm is pruned!
-    let dexdump = PathBuf::from(
-        r"C:\Users\sterepando\scoop\apps\android-clt\current\build-tools\34.0.0\dexdump.exe",
-    );
-    if dexdump.exists() {
+    // 6. Verify tree-shaking in pure Rust (always runs!) + optional dexdump
+    let dex_raw = fs::read(&out_dex).unwrap();
+    let dex_lossy = String::from_utf8_lossy(&dex_raw);
+    assert!(dex_lossy.contains("fast_calc"), "fast_calc must be in DEX");
+    assert!(!dex_lossy.contains("unused_complex_algorithm"), "unused_complex_algorithm must be tree-shaken away!");
+    if let Some(dexdump) = find_dexdump_tool() {
         let disasm = Command::new(&dexdump)
             .args(["-d", out_dex.to_str().unwrap()])
             .output()

@@ -262,20 +262,21 @@ sync fn onActivityCreate(param: MethodHookParam):
 ## 5. CLI Cheat Sheet
 
 ```bash
-synvra verify <files|dir> [--json] [--strict] [--no-preview] [--profile] [--target dex|native] [-s app.sstub]
-synvra explain <CODE>                                   # Detailed manual for any diagnostic code (e.g. SAFE002)
+synvra verify <files|dir> [--json] [--strict] [--no-preview] [--profile] [--target dex|native] [--all-targets] [-s app.sstub]
+synvra explain <CODE>                                   # Detailed manual for any diagnostic code (e.g. SAFE002, TYPE008, DEX002)
 synvra doctor                                           # Check local compilers, cross-compilers, JVM, and SDK
+synvra cache inspect | clear                            # Inspect or clear `.synvra_cache/` incremental cache entries
 synvra preview <files> [--format ascii|json|svg|png] [-o out]   # 100% accurate multi-panel Cyrillic-ready UI preview
-synvra ui-test <files> -a all [--devices default|all] [--json]  # Interactive UI simulator with real handler execution
+synvra ui-test <files> [-a all] [--devices default|all] [--random-actions N --seed S] [--json]
 synvra fix <files> [--write] [--json]                   # Token-safe UI auto-fixer (never touches strings/comments)
-synvra watch [dir] [-s app.sstub] [--no-preview]        # Live background self-verifier
+synvra watch [dir] [-s app.sstub] [--no-preview]        # Live background self-verifier (tracks embeds & stubs too)
 synvra build <files> -o classes.dex [--incremental]     # Direct AST-to-DEX v039 compile (content-addressed cache)
 synvra build <files> --target bundle -o out.synpkg      # Bundle DEX + native libs/*.so
 synvra build <files> --target native [--triple T] -o bin # Standalone C11 -O3 Native AOT executable (with real dlopen FFI)
 synvra run <files>                                      # Compile via Native AOT and execute immediately
-synvra test <files> [--filter name]                     # Execute `test "name":` blocks natively + verify DEX
+synvra test <files> [--filter name] [--require-execution] [--differential]  # Isolated Native AOT execution + DEX check
 synvra native inspect <lib.so> [--filter sym]           # Inspect ELF .so exported symbols
-synvra native build <src.c|cpp|rs> -o libs/arm64-v8a    # Compile native .so library
+synvra native build <src.c|cpp|rs> [--target T] -o libs/arm64-v8a  # Compile native .so library
 synvra stubs <app.apk> -f pkg/ -o app.sstub             # Extract APK/JAR/DEX stub index
 synvra self-update                                      # Upgrade to latest GitHub Release
 ```

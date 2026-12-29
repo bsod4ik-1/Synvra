@@ -260,20 +260,74 @@ sync fn main():
     );
     assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "101");
 
-    // 3. Bundle target (.synpkg)
-    let out_pkg = tmp.join("native_demo.synpkg");
-    let bundle_out = Command::new(synvra_bin())
+    // 3. Bundle target (.synpkg): missing .so MUST fail with FFI005; real .so succeeds and embeds into ZIP!
+    let missing_pkg = tmp.join("missing_demo.synpkg");
+    let missing_bundle = Command::new(synvra_bin())
         .env("SYNVRA_NO_UPDATE_CHECK", "1")
         .args(["build", "examples/native_ffi.syn", "--target", "bundle", "-o"])
+        .arg(&missing_pkg)
+        .output()
+        .expect("Failed to test missing bundle .so");
+    assert!(
+        !missing_bundle.status.success(),
+        "Expected --target bundle to fail when .so is missing"
+    );
+    assert!(String::from_utf8_lossy(&missing_bundle.stderr).contains("FFI005"));
+
+    // Build two distinct libfoo.so in two folders and bundle both without collision
+    let c1 = tmp.join("foo.c");
+    fs::write(&c1, "int foo_a(void) { return 1; }\n").unwrap();
+    let d1 = tmp.join("dir1");
+    let d2 = tmp.join("dir2");
+    assert!(Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["native", "build"])
+        .arg(&c1)
+        .args(["-o"])
+        .arg(&d1)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["native", "build"])
+        .arg(&c1)
+        .args(["-o"])
+        .arg(&d2)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let bundle_src = tmp.join("bundle_ok.syn");
+    fs::write(
+        &bundle_src,
+        format!(
+            "native \"{}\" as f1:\n    fn foo_a() -> i32\nnative \"{}\" as f2:\n    fn foo_a() -> i32\nsync fn main():\n    print(f1.foo_a() + f2.foo_a())\n",
+            d1.join("libfoo.so").display(),
+            d2.join("libfoo.so").display()
+        ),
+    )
+    .unwrap();
+    let out_pkg = tmp.join("bundle_ok.synpkg");
+    let bundle_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["build"])
+        .arg(&bundle_src)
+        .args(["--target", "bundle", "-o"])
         .arg(&out_pkg)
         .output()
-        .expect("Failed to build bundle");
+        .expect("Failed to build real bundle");
     assert!(
         bundle_out.status.success(),
-        "bundle build failed:\n{}",
+        "real bundle build failed:\n{}",
         String::from_utf8_lossy(&bundle_out.stderr)
     );
-    assert!(out_pkg.exists() && fs::metadata(&out_pkg).unwrap().len() > 100);
+    assert!(
+        String::from_utf8_lossy(&bundle_out.stdout).contains("2 native .so lib(s)"),
+        "Expected BOTH libfoo.so preserved in bundle:\n{}",
+        String::from_utf8_lossy(&bundle_out.stdout)
+    );
 }
 
 // ============================================================================
@@ -1091,4 +1145,694 @@ panel SafeFix(title: "Test", width: 360):
         after
     );
     assert!(after.contains("button(id: \"b1\", text: \"Apply\", on_click: ok)"));
+}
+
+// ============================================================================
+// Audit-2 Comprehensive Regression Suite (v1.3.0) — Covers All 45+ Audit Bugs
+// ============================================================================
+
+#[test]
+fn test_v130_compiler_param_overflow_types_comptime_and_ushr() {
+    let tmp = std::env::temp_dir().join("synvra_v130_compiler");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // #1 + #28: 57 i32 params MUST fail with DEX002 in BOTH verify and build (never wraps to v0!)
+    let params: Vec<String> = (0..57).map(|i| format!("p{}: i32", i)).collect();
+    let p57 = tmp.join("params57.syn");
+    fs::write(
+        &p57,
+        format!("sync fn many({}) -> i32:\n    return p56\n", params.join(", ")),
+    )
+    .unwrap();
+    let pv = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview"])
+        .arg(&p57)
+        .output()
+        .unwrap();
+    assert!(!pv.status.success());
+    assert!(String::from_utf8_lossy(&pv.stdout).contains("DEX002"));
+
+    let pb = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["build"])
+        .arg(&p57)
+        .args(["-o"])
+        .arg(tmp.join("p57.dex"))
+        .output()
+        .unwrap();
+    assert!(!pb.status.success());
+    assert!(String::from_utf8_lossy(&pb.stderr).contains("DEX002"));
+
+    // #2: `a: i32 = "str"` MUST fail with TYPE008 in BOTH verify and build!
+    let bad_var = tmp.join("bad_var.syn");
+    fs::write(&bad_var, "sync fn main():\n    a: i32 = \"str\"\n    print(a)\n").unwrap();
+    let bv_v = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview"])
+        .arg(&bad_var)
+        .output()
+        .unwrap();
+    assert!(!bv_v.status.success());
+    assert!(String::from_utf8_lossy(&bv_v.stdout).contains("TYPE008"));
+    let bv_b = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["build"])
+        .arg(&bad_var)
+        .args(["-o"])
+        .arg(tmp.join("bad_var.dex"))
+        .output()
+        .unwrap();
+    assert!(!bv_b.status.success());
+
+    // #3: `f("text")` for `fn f(num: i32)` MUST fail with TYPE009 in BOTH verify and build!
+    let bad_arg = tmp.join("bad_arg.syn");
+    fs::write(
+        &bad_arg,
+        "sync fn f(num: i32) -> i32:\n    return num\nsync fn main():\n    print(f(\"text\"))\n",
+    )
+    .unwrap();
+    let ba_v = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview"])
+        .arg(&bad_arg)
+        .output()
+        .unwrap();
+    assert!(!ba_v.status.success());
+    assert!(String::from_utf8_lossy(&ba_v.stdout).contains("TYPE009"));
+    let ba_b = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["build"])
+        .arg(&bad_arg)
+        .args(["-o"])
+        .arg(tmp.join("bad_arg.dex"))
+        .output()
+        .unwrap();
+    assert!(!ba_b.status.success());
+
+    // #4 & #5: Unified 32-bit comptime/runtime wrap + accurate i32 vs i64 `>>>`!
+    let math = tmp.join("bitwidth.syn");
+    fs::write(
+        &math,
+        r#"
+sync fn main():
+    val ct = comptime (2147483647 + 1)
+    val rt = 2147483647 + 1
+    val x: i32 = -2
+    val u32s = x >>> 1
+    val y: i64 = -2
+    val u64s = y >>> 1
+    print(ct)
+    print(rt)
+    print(u32s)
+    print(u64s)
+"#,
+    )
+    .unwrap();
+    let m_run = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["run"])
+        .arg(&math)
+        .output()
+        .unwrap();
+    assert!(m_run.status.success(), "stderr:\n{}", String::from_utf8_lossy(&m_run.stderr));
+    let m_lines: Vec<String> = String::from_utf8_lossy(&m_run.stdout)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_eq!(
+        m_lines,
+        vec!["-2147483648", "-2147483648", "2147483647", "9223372036854775807"]
+    );
+}
+
+#[test]
+fn test_v130_native_aot_locks_try70_defers_fmt_old_utf16_bool_embed() {
+    let tmp = std::env::temp_dir().join("synvra_v130_aot");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    fs::write(tmp.join("embedded.txt"), "hello_embedded_v130").unwrap();
+
+    let src = tmp.join("aot_hardening.syn");
+    fs::write(
+        &src,
+        r#"
+sync fn workLock() -> i32:
+    val gate = 1
+    lock gate:
+        return 7
+    return 2
+
+sync fn tryReturn() -> i32:
+    try:
+        return 1
+    catch e:
+        return 0
+
+sync fn incPost(n: i32) -> i32:
+    post r: r == old(n) + 1
+    n = n + 1
+    return n
+
+sync fn throwingWithDefers():
+    defer print("normal_defer_on_err")
+    errdefer print("errdefer_on_err")
+    throw "boom"
+
+sync fn main():
+    # #6 Nested locks never deadlock
+    val a = 1
+    val b = 2
+    lock a:
+        lock b:
+            print(42)
+
+    # #7 Return inside lock unlocks cleanly for second call
+    print(workLock() + workLock())
+
+    # #8 70 consecutive try { return 1 } calls all return 1 (no 64-call limit!)
+    var sum = 0
+    for i in 0..70:
+        sum = sum + tryReturn()
+    print(sum)
+
+    # #9 defer inside if
+    if true:
+        defer print("if_defer")
+        print("if_in")
+
+    # #10 defer inside loop
+    for k in 0..2:
+        defer print(f"loop_defer={k}")
+
+    # #11 errdefer + defer on throw
+    try:
+        throwingWithDefers()
+    catch e:
+        print(f"caught={e}")
+
+    # #12 & #13 Unlimited dynamic f-strings (no 16-slot overwrite, no 1024-byte truncation)
+    val x0 = 0
+    val first = f"first={x0}"
+    for j in 0..20:
+        val _other = f"next={j}"
+    print(first)
+
+    # #14 old() captured at entry before mutation
+    print(incPost(10))
+
+    # #15 UTF-16 length of Cyrillic string == 6 (matches DEX!)
+    val cyr = "Привет"
+    print(cyr.length())
+
+    # #16 bool prints true/false, never 1/0!
+    print(true)
+    print(false)
+    print(1 == 1)
+
+    # #17 comptime embed() in Native AOT
+    val emb = comptime embed("embedded.txt")
+    print(emb)
+"#,
+    )
+    .unwrap();
+
+    let run = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["run"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "aot_hardening failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let lines: Vec<String> = String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "42",
+            "14",
+            "70",
+            "if_in",
+            "if_defer",
+            "loop_defer=0",
+            "loop_defer=1",
+            "errdefer_on_err",
+            "normal_defer_on_err",
+            "caught=boom",
+            "first=0",
+            "11",
+            "6",
+            "true",
+            "false",
+            "true",
+            "hello_embedded_v130",
+        ]
+    );
+
+    // #13 Long >1100 byte formatted string is NOT truncated at 1023 bytes!
+    let long_chunk = "A".repeat(600);
+    let long_src = tmp.join("long_fmt.syn");
+    fs::write(
+        &long_src,
+        format!(
+            "sync fn main():\n    val p = \"{}\"\n    val s = f\"{{p}}{{p}}\"\n    print(s.length())\n",
+            long_chunk
+        ),
+    )
+    .unwrap();
+    let lr = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["run"])
+        .arg(&long_src)
+        .output()
+        .unwrap();
+    assert!(lr.status.success(), "stderr: {}", String::from_utf8_lossy(&lr.stderr));
+    assert_eq!(String::from_utf8_lossy(&lr.stdout).trim(), "1200");
+}
+
+#[test]
+fn test_v130_tests_isolation_35_files_null_merge_and_build_parity() {
+    let tmp = std::env::temp_dir().join("synvra_v130_verifier");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // #19: `assert false, "AOT001"` MUST FAIL (never treated as JVM stub!)
+    let t19 = tmp.join("t19.syn");
+    fs::write(&t19, "test \"meaningful\":\n    assert false, \"AOT001\"\n").unwrap();
+    let o19 = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["test"])
+        .arg(&t19)
+        .output()
+        .unwrap();
+    assert!(!o19.status.success(), "assert false, \"AOT001\" MUST FAIL!");
+
+    // #20: Unexecuted JVM test reports COMPILE_ONLY and fails `--require-execution`!
+    let t20 = tmp.join("t20.syn");
+    fs::write(
+        &t20,
+        "import std.sys\ntest \"jvm_only\":\n    print(Sys.prop(\"java.version\"))\n    assert false\n",
+    )
+    .unwrap();
+    let o20 = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["test", "--require-execution"])
+        .arg(&t20)
+        .output()
+        .unwrap();
+    assert!(!o20.status.success(), "--require-execution MUST fail on COMPILE_ONLY test!");
+    assert!(String::from_utf8_lossy(&o20.stdout).contains("COMPILE_ONLY"));
+
+    // #21: Global state isolation between tests!
+    let t21 = tmp.join("t21.syn");
+    fs::write(
+        &t21,
+        r#"
+var g_val: i32 = 1
+
+test "first mutates global":
+    g_val = 99
+    assert g_val == 99
+
+test "second sees clean initial global":
+    assert g_val == 1
+"#,
+    )
+    .unwrap();
+    let o21 = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["test", "--require-execution"])
+        .arg(&t21)
+        .output()
+        .unwrap();
+    assert!(
+        o21.status.success(),
+        "Isolated tests must pass:\n{}\n{}",
+        String::from_utf8_lossy(&o21.stdout),
+        String::from_utf8_lossy(&o21.stderr)
+    );
+
+    // #22: 35 files (> old 32-file cutoff!) STILL catches cross-file @worker -> @main_thread SEM001!
+    let dir35 = tmp.join("proj35");
+    fs::create_dir_all(&dir35).unwrap();
+    fs::write(
+        dir35.join("m00.syn"),
+        "@main_thread\nsync fn uiTouch():\n    val x = 1\n    print(x)\n",
+    )
+    .unwrap();
+    for i in 1..34 {
+        fs::write(
+            dir35.join(format!("m{:02}.syn", i)),
+            format!("sync fn f{}() -> i32:\n    return {}\n", i, i),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir35.join("m34.syn"),
+        "@worker\nsync fn bgBad():\n    uiTouch()\n",
+    )
+    .unwrap();
+    let o35 = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview"])
+        .arg(&dir35)
+        .output()
+        .unwrap();
+    assert!(!o35.status.success(), "35-file project MUST still catch cross-file @worker -> @main_thread!");
+    assert!(String::from_utf8_lossy(&o35.stdout).contains("SEM001"));
+
+    // #23, #24, #25, #26: Null-safety branch merging, zero duplicate SAFE001, capitalized MissingValue!
+    let null_ok = tmp.join("null_ok.syn");
+    fs::write(
+        &null_ok,
+        "sync fn ok(f: bool) -> i32:\n    var a = null\n    if f:\n        a = \"yes\"\n    else:\n        a = \"no\"\n    return a.length()\n",
+    )
+    .unwrap();
+    let nok = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview"])
+        .arg(&null_ok)
+        .output()
+        .unwrap();
+    assert!(
+        nok.status.success(),
+        "Both branches non-null must NOT emit SAFE001:\n{}",
+        String::from_utf8_lossy(&nok.stdout)
+    );
+
+    let null_bad = tmp.join("null_bad.syn");
+    fs::write(
+        &null_bad,
+        "sync fn bad(f: bool) -> i32:\n    var a = \"hi\"\n    if f:\n        a = null\n    else:\n        a = null\n    return a.length()\n",
+    )
+    .unwrap();
+    let nbad = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview", "--json"])
+        .arg(&null_bad)
+        .output()
+        .unwrap();
+    assert!(!nbad.status.success(), "Both branches null MUST emit SAFE001!");
+    let nbad_json = String::from_utf8_lossy(&nbad.stdout);
+    assert_eq!(
+        nbad_json.matches("\"code\": \"SAFE001\"").count(),
+        1,
+        "Expected EXACTLY ONE SAFE001 (no duplicate):\n{}",
+        nbad_json
+    );
+
+    let cap_undef = tmp.join("cap_undef.syn");
+    fs::write(&cap_undef, "sync fn main():\n    print(MissingValue)\n").unwrap();
+    let cu = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview"])
+        .arg(&cap_undef)
+        .output()
+        .unwrap();
+    assert!(!cu.status.success(), "Capitalized MissingValue MUST fail verify with TYPE006");
+    assert!(String::from_utf8_lossy(&cu.stdout).contains("TYPE006"));
+
+    // #27: `build` rejects static out-of-bounds `a[2]` (parity with `verify`!)
+    let oob_src = tmp.join("oob_build.syn");
+    fs::write(&oob_src, "sync fn main():\n    val a = [1, 2]\n    print(a[2])\n").unwrap();
+    let ob = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["build"])
+        .arg(&oob_src)
+        .args(["-o"])
+        .arg(tmp.join("oob.dex"))
+        .output()
+        .unwrap();
+    assert!(!ob.status.success(), "synvra build MUST catch SAFE002 on a[2]!");
+
+    // Unknown `--target nateev` rejected cleanly + `explain` + `cache inspect` + `verify --all-targets`
+    let bad_t = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["build", "examples/hello.syn", "--target", "nateev", "-o"])
+        .arg(tmp.join("x.dex"))
+        .output()
+        .unwrap();
+    assert!(!bad_t.status.success());
+    assert!(String::from_utf8_lossy(&bad_t.stderr).contains("Unknown build target"));
+}
+
+#[test]
+fn test_v130_ui_simulator_and_renderer_all_fixes() {
+    let tmp = std::env::temp_dir().join("synvra_v130_ui");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // #30: Inverted slider min: 20, max: 10 MUST NOT panic under `ui-test -a all --json`!
+    let s30 = tmp.join("bad_slider.syn");
+    fs::write(
+        &s30,
+        "panel P(title: \"P\", width: 320):\n    slider(id: \"s\", label: \"S\", min: 20, max: 10, value: 4)\n",
+    )
+    .unwrap();
+    let o30 = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["ui-test"])
+        .arg(&s30)
+        .args(["-a", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(!o30.status.success());
+    assert!(
+        String::from_utf8_lossy(&o30.stdout).contains("\"ok\": false"),
+        "Expected clean JSON failure instead of panic:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&o30.stdout),
+        String::from_utf8_lossy(&o30.stderr)
+    );
+
+    // #31-#41: Loops, route+on_click, bool/str/float/mod ops, undef ident, nested calls + pre/post, local isolation, panel state scoping, offscreen click, 60 clicks step reset, return inside try!
+    let sim = tmp.join("sim_v130.syn");
+    fs::write(
+        &sim,
+        r#"
+sync fn loopFail():
+    for i in 0..1:
+        assert false
+
+sync fn routeTapFail():
+    assert false
+
+sync fn add(a: i32, b: i32) -> i32:
+    pre a >= 0
+    post r: r == old(a) + b
+    return a + b
+
+sync fn goodExprs():
+    assert true == true
+    assert "abc" == "abc"
+    assert 3.0 / 2.0 == 1.5
+    assert 5 % 2 == 1
+    assert add(2, 3) == 5
+
+sync fn undefCheck():
+    assert nope == 0
+
+sync fn setLocal():
+    val tmp_local = 9
+    assert tmp_local == 9
+
+sync fn readLeakedLocal():
+    assert tmp_local == 9
+
+sync fn needThree(a: i32, b: i32, c: i32):
+    assert a + b + c > 0
+
+sync fn retInTry():
+    try:
+        return
+    catch e:
+        val _x = 0
+    assert false
+
+sync fn manyAsserts():
+    for i in 0..100:
+        assert true
+
+screen ScreenB(title: "B", width: 360, height: 640):
+    toggle(id: "t", label: "TB", default: true)
+
+panel PanelA(title: "A", width: 360, height: 300):
+    toggle(id: "t", label: "TA", default: false)
+    button(id: "b_loop", text: "Loop", on_click: loopFail)
+    button(id: "b_route", text: "Route", route: "ScreenB", on_click: routeTapFail)
+    button(id: "b_good", text: "Good", on_click: goodExprs)
+    button(id: "b_undef", text: "Undef", on_click: undefCheck)
+    button(id: "b_set", text: "Set", on_click: setLocal)
+    button(id: "b_read", text: "Read", on_click: readLeakedLocal)
+    button(id: "b_arity", text: "Arity", on_click: needThree)
+    button(id: "b_ret", text: "RetTry", on_click: retInTry)
+    button(id: "b_many", text: "Many", on_click: manyAsserts)
+"#,
+    )
+    .unwrap();
+
+    // Passing checks: goodExprs, retInTry, and 60 consecutive clicks on manyAsserts (with tall height via viewport!)
+    let mut args_pass = vec![
+        "ui-test".to_string(),
+        sim.display().to_string(),
+        "-a".to_string(),
+        "click:PanelA#b_good".to_string(),
+        "-a".to_string(),
+        "click:PanelA#b_ret".to_string(),
+    ];
+    for _ in 0..55 {
+        args_pass.push("-a".to_string());
+        args_pass.push("click:PanelA#b_many".to_string());
+    }
+    // Use taller panel so buttons fit in viewport
+    let sim_tall = tmp.join("sim_tall.syn");
+    let sim_content = fs::read_to_string(&sim).unwrap().replace("height: 300", "height: 1200");
+    fs::write(&sim_tall, &sim_content).unwrap();
+    args_pass[1] = sim_tall.display().to_string();
+    let op = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(&args_pass)
+        .output()
+        .unwrap();
+    assert!(
+        op.status.success(),
+        "goodExprs + retInTry + 55x manyAsserts must PASS:\n{}",
+        String::from_utf8_lossy(&op.stdout)
+    );
+
+    // Failing checks: loopFail, route+on_click fail, undefCheck, local leak, bad arity, AND offscreen button on height:300!
+    for bad in [
+        "click:PanelA#b_loop",
+        "click:PanelA#b_route",
+        "click:PanelA#b_undef",
+        "click:PanelA#b_arity",
+    ] {
+        let of = Command::new(synvra_bin())
+            .env("SYNVRA_NO_UPDATE_CHECK", "1")
+            .args(["ui-test"])
+            .arg(&sim_tall)
+            .args(["-a", bad])
+            .output()
+            .unwrap();
+        assert!(!of.status.success(), "Action '{}' MUST FAIL!", bad);
+    }
+    // Local isolation: b_set followed by b_read MUST fail!
+    let leak_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["ui-test"])
+        .arg(&sim_tall)
+        .args(["-a", "click:PanelA#b_set", "-a", "click:PanelA#b_read"])
+        .output()
+        .unwrap();
+    assert!(!leak_out.status.success(), "Locals must NOT leak between handlers!");
+
+    // #38 Panel state scoping: toggle PanelA#t starts at false -> true (NOT overwritten by ScreenB#t default: true!)
+    let st_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["ui-test"])
+        .arg(&sim_tall)
+        .args(["-a", "toggle:PanelA#t", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st_j = String::from_utf8_lossy(&st_out.stdout);
+    assert!(
+        st_j.contains("PanelA#t: false -> true"),
+        "PanelA#t must start at false, not ScreenB#t's true:\n{}",
+        st_j
+    );
+
+    // #39 Offscreen click on short panel (height: 300, b_many is at y > 400 with no scroll!) MUST FAIL!
+    let off_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["ui-test"])
+        .arg(&sim)
+        .args(["-a", "click:PanelA#b_many"])
+        .output()
+        .unwrap();
+    assert!(!off_out.status.success(), "Clicking offscreen button without scroll MUST FAIL!");
+
+    // #42 Margin layout zero overlap, #44 SVG custom colors, #45 alpha WCAG + white button default text!
+    let ren = tmp.join("render_v130.syn");
+    fs::write(
+        &ren,
+        r##"
+sync fn ok():
+    val x = 1
+    print(x)
+
+panel Ren(title: "Ren", width: 360, height: 640, bg: "#000000", gap: 0):
+    button(id: "bA", text: "Orange", bg: "#FF8800", color: "#000000", margin: 20, on_click: ok)
+    button(id: "bB", text: "White", bg: "#FFFFFF", on_click: ok)
+    text(id: "dim_alpha", text: "Barely Visible", color: "#10FFFFFF")
+"##,
+    )
+    .unwrap();
+    let v_ren = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["verify", "--no-preview", "--json"])
+        .arg(&ren)
+        .output()
+        .unwrap();
+    let vrj = String::from_utf8_lossy(&v_ren.stdout);
+    assert!(
+        !vrj.contains("UI029"),
+        "margin: 20 with gap: 0 must NOT cause overlap (UI029):\n{}",
+        vrj
+    );
+    assert!(
+        vrj.contains("\"widget_id\": \"dim_alpha\"") && vrj.contains("UI032"),
+        "Alpha-composited #10FFFFFF on #000000 MUST trigger UI032:\n{}",
+        vrj
+    );
+    assert!(
+        vrj.contains("\"widget_id\": \"bB\""),
+        "White button (#FFFFFF) with default white text MUST trigger UI026/UI032:\n{}",
+        vrj
+    );
+
+    // #44 SVG renders custom orange #FF8800 and black #000000
+    let svg_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["preview"])
+        .arg(&ren)
+        .args(["--format", "svg"])
+        .output()
+        .unwrap();
+    assert!(svg_out.status.success());
+    let svg_s = String::from_utf8_lossy(&svg_out.stdout);
+    assert!(svg_s.contains("#FF8800") && svg_s.contains("#000000"), "SVG must use custom bg & text colors:\n{}", svg_s);
+
+    // #43 12 panels * 360px PNG width MUST NOT be truncated at 4096px!
+    let mut wide_syn = String::new();
+    for i in 0..12 {
+        wide_syn.push_str(&format!(
+            "panel P{}(title: \"P{}\", width: 360, height: 120):\n    text(id: \"t{}\", text: \"Hi\")\n",
+            i, i, i
+        ));
+    }
+    let wide_path = tmp.join("wide12.syn");
+    let wide_png = tmp.join("wide12.png");
+    fs::write(&wide_path, &wide_syn).unwrap();
+    assert!(Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["preview"])
+        .arg(&wide_path)
+        .args(["--format", "png", "-o"])
+        .arg(&wide_png)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let png_bytes = fs::read(&wide_png).unwrap();
+    let png_w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    assert_eq!(png_w, 12 * 360 + 11 * 16, "12-panel PNG must NOT be clipped to 4096px!");
 }

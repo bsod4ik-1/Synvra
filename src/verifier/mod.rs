@@ -74,6 +74,7 @@ pub struct VerifyOptions {
     pub strict: bool,
     pub no_preview: bool,
     pub target: Option<String>,
+    pub all_targets: bool,
     pub profile: bool,
 }
 
@@ -83,6 +84,7 @@ pub struct PassProfile {
     pub borrow_ms: f64,
     pub deep_ms: f64,
     pub ui_ms: f64,
+    pub io_ms: f64,
     pub total_ms: f64,
 }
 
@@ -128,8 +130,8 @@ impl VerificationReport {
         out.push_str(&format!("  \"warnings\": {},\n", self.warning_count()));
         out.push_str(&format!("  \"elapsed_ms\": {:.2},\n", self.elapsed_ms));
         out.push_str(&format!(
-            "  \"profile\": {{\"parse_ms\": {:.2}, \"borrow_ms\": {:.2}, \"deep_ms\": {:.2}, \"ui_ms\": {:.2}, \"total_ms\": {:.2}}},\n",
-            self.profile.parse_ms, self.profile.borrow_ms, self.profile.deep_ms, self.profile.ui_ms, self.profile.total_ms
+            "  \"profile\": {{\"parse_ms\": {:.2}, \"borrow_ms\": {:.2}, \"deep_ms\": {:.2}, \"ui_ms\": {:.2}, \"io_ms\": {:.2}, \"total_ms\": {:.2}}},\n",
+            self.profile.parse_ms, self.profile.borrow_ms, self.profile.deep_ms, self.profile.ui_ms, self.profile.io_ms, self.profile.total_ms
         ));
         out.push_str("  \"files\": [");
         for (i, f) in self.files.iter().enumerate() {
@@ -211,11 +213,12 @@ impl VerificationReport {
         }
         if show_profile {
             out.push_str(&format!(
-                "  profile: parse={:.2}ms borrow={:.2}ms deep={:.2}ms ui={:.2}ms total={:.2}ms\n",
+                "  profile: parse={:.2}ms borrow={:.2}ms deep={:.2}ms ui={:.2}ms io={:.2}ms total={:.2}ms\n",
                 self.profile.parse_ms,
                 self.profile.borrow_ms,
                 self.profile.deep_ms,
                 self.profile.ui_ms,
+                self.profile.io_ms,
                 self.profile.total_ms
             ));
         }
@@ -227,7 +230,8 @@ impl VerificationReport {
     /// 2. `preview.txt`
     /// 3. `diagnostics.json`
     /// 4. `status.txt` LAST so readers polling `status.txt` always see consistent PNG/JSON!
-    pub fn write_live_artifacts(&self, workspace_root: &Path, no_preview: bool) -> Result<(), String> {
+    pub fn write_live_artifacts(&mut self, workspace_root: &Path, no_preview: bool) -> Result<(), String> {
+        let t_io = Instant::now();
         let state_dir = workspace_root.join(".synvra");
         fs::create_dir_all(&state_dir)
             .map_err(|e| format!("Failed to create {}: {}", state_dir.display(), e))?;
@@ -251,6 +255,9 @@ impl VerificationReport {
         }
         fs::write(state_dir.join("preview.txt"), preview_txt)
             .map_err(|e| format!("Failed to write preview.txt: {}", e))?;
+
+        self.profile.io_ms = t_io.elapsed().as_secs_f64() * 1000.0;
+        self.profile.total_ms = self.elapsed_ms + self.profile.io_ms;
 
         fs::write(state_dir.join("diagnostics.json"), self.to_json())
             .map_err(|e| format!("Failed to write diagnostics.json: {}", e))?;
@@ -441,23 +448,12 @@ pub fn verify_files(
         }
     }
 
-    // Step 2a: BorrowChecker pass (O(N) symbol pre-registration for multi-module)
+    // Step 2a: BorrowChecker pass — TRUE O(N) via SharedModuleSymbols (NEVER disables checks at >32 files!)
     let t_borrow = Instant::now();
-    let mut base_checker = BorrowChecker::with_unused_imports_allowed(opts.allow_unused_imports);
-    for m in &modules_only {
-        base_checker.register_module_symbols(m);
-    }
-    for (idx, (path, m)) in parsed_modules.iter().enumerate() {
+    let shared_symbols = crate::checker::SharedModuleSymbols::from_modules(&modules_only);
+    for (path, m) in &parsed_modules {
         let file_str = path.display().to_string();
-        let mut checker = BorrowChecker::with_unused_imports_allowed(opts.allow_unused_imports);
-        // Only register sibling modules when <= 32 files (for 200+ independent modules, register current + referenced)
-        if modules_only.len() <= 32 {
-            for (other_idx, other_mod) in modules_only.iter().enumerate() {
-                if other_idx != idx {
-                    checker.register_module_symbols(other_mod);
-                }
-            }
-        }
+        let mut checker = BorrowChecker::with_shared_symbols(&shared_symbols, opts.allow_unused_imports);
         let mut check_mod = m.clone();
         for u in &m.ui_decls {
             check_mod.types.push(crate::ui::lower_ui_decl_to_type(u));
@@ -468,7 +464,15 @@ pub fn verify_files(
         if let Err(errors) = checker.check_module(&check_mod) {
             for e in errors {
                 let (line, col) = extract_line_col(&e);
-                let code = if e.starts_with("TYPE001") { "TYPE001" } else { "SEM001" };
+                let code = if e.starts_with("TYPE001") {
+                    "TYPE001"
+                } else if e.starts_with("TYPE008") {
+                    "TYPE008"
+                } else if e.starts_with("TYPE009") {
+                    "TYPE009"
+                } else {
+                    "SEM001"
+                };
                 diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     code: code.to_string(),
@@ -484,11 +488,15 @@ pub fn verify_files(
             }
         }
     }
-    let _ = &base_checker;
     profile.borrow_ms = t_borrow.elapsed().as_secs_f64() * 1000.0;
 
-    // Step 2b: Deep Static Analysis (paths, imports, FFI, hooks, flow, memory, perf, undefined vars, AOT compat)
+    // Step 2b: Deep Static Analysis (paths, imports, FFI, hooks, flow, memory, perf, undefined vars, DEX reg limits, AOT compat)
     let t_deep = Instant::now();
+    let check_native = opts.all_targets
+        || opts
+            .target
+            .as_deref()
+            .map_or(false, |t| t.eq_ignore_ascii_case("native") || t.eq_ignore_ascii_case("exe"));
     for (path, m) in &parsed_modules {
         let file_str = path.display().to_string();
         let src_lines = source_map.get(&file_str).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -500,27 +508,26 @@ pub fn verify_files(
         verify_hooks(&file_str, m, &mut sdk, &mut diagnostics);
         verify_deep_code_quality(&file_str, src_lines, m, &fn_arities, &global_known_symbols, &mut diagnostics);
 
-        // Optional backend compatibility check (`synvra verify --target native`)
-        if let Some(ref tgt) = opts.target {
-            if tgt.eq_ignore_ascii_case("native") || tgt.eq_ignore_ascii_case("exe") {
-                if let Err(aot_err) = crate::native_aot::emit_c99(
-                    std::slice::from_ref(m),
-                    ContractPolicy::Enforce,
-                    false,
-                ) {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        code: "AOT001".to_string(),
-                        category: "aot".to_string(),
-                        file: file_str.clone(),
-                        line: 1,
-                        col: 1,
-                        message: aot_err,
-                        hint: Some("Adjust construct for Native AOT or target `--target dex`.".to_string()),
-                        snippet: None,
-                        widget_id: None,
-                    });
-                }
+        // Optional backend compatibility check (`synvra verify --target native` or `--all-targets`)
+        if check_native {
+            if let Err(aot_err) = crate::native_aot::emit_c99(
+                std::slice::from_ref(m),
+                ContractPolicy::Enforce,
+                false,
+            ) {
+                let code = if aot_err.starts_with("PATH002") { "PATH002" } else { "AOT001" };
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: code.to_string(),
+                    category: "aot".to_string(),
+                    file: file_str.clone(),
+                    line: 1,
+                    col: 1,
+                    message: aot_err,
+                    hint: Some("Adjust construct for Native AOT or target `--target dex`.".to_string()),
+                    snippet: None,
+                    widget_id: None,
+                });
             }
         }
     }
@@ -829,6 +836,83 @@ const SECRET_KEYWORDS: &[&str] = &[
     "sk-", "sk_live_", "ghp_", "gho_", "AIzaSy", "AKIA", "-----BEGIN PRIVATE KEY-----",
 ];
 
+#[derive(Clone)]
+struct SymbolScope<'a> {
+    global: &'a HashSet<String>,
+    module: &'a HashSet<String>,
+    locals: HashSet<String>,
+}
+
+impl<'a> SymbolScope<'a> {
+    fn new(global: &'a HashSet<String>, module: &'a HashSet<String>) -> Self {
+        Self {
+            global,
+            module,
+            locals: HashSet::new(),
+        }
+    }
+    fn contains(&self, name: &str) -> bool {
+        self.locals.contains(name) || self.module.contains(name) || self.global.contains(name)
+    }
+    fn insert(&mut self, name: String) {
+        self.locals.insert(name);
+    }
+}
+
+const BUILTIN_TYPE_SYMBOLS: &[&str] = &[
+    "System", "String", "Math", "Object", "Thread", "Class", "Self", "self",
+    "Integer", "Long", "Float", "Double", "Boolean", "Character", "Byte", "Short", "Number",
+    "Throwable", "Exception", "RuntimeException", "Error", "StringBuilder",
+    "ArrayList", "HashMap", "HashSet", "List", "Map", "Set", "Arrays", "Collections",
+    "File", "FileInputStream", "FileOutputStream", "InputStream", "OutputStream",
+    "BufferedReader", "BufferedWriter", "ZipFile", "Socket", "ServerSocket",
+    "Bitmap", "Canvas", "Paint", "Path", "Rect", "RectF", "Point", "PointF",
+    "Matrix", "Shader", "BitmapShader", "LinearGradient", "Color", "PorterDuff",
+    "PorterDuffColorFilter", "ColorFilter", "Log", "Context", "Activity", "View",
+    "Resources", "DisplayMetrics", "Build", "Intent", "Bundle", "Handler", "Looper",
+    "Sys", "Fs", "Http", "Json", "AndroidUi", "ColorUtils", "MD3Components", "Bench",
+    "IntList", "FloatList", "IntIntMap", "IntObjMap", "LruCache",
+    "SynvraBridge", "MethodHookParam", "Reflect",
+];
+
+fn count_stmt_local_slots(stmts: &[Stmt], seen: &mut HashSet<String>) -> usize {
+    let mut slots = 0usize;
+    for s in stmts {
+        match s {
+            Stmt::Assign { target, explicit_type, .. } => {
+                if seen.insert(target.clone()) {
+                    slots += match explicit_type {
+                        Some(Type::I64 | Type::F64) => 2,
+                        _ => 1,
+                    };
+                }
+            }
+            Stmt::If { then_branch, else_branch, .. }
+            | Stmt::IfChain { then_branch, else_branch, .. } => {
+                slots += count_stmt_local_slots(then_branch, seen);
+                if let Some(eb) = else_branch {
+                    slots += count_stmt_local_slots(eb, seen);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::Block(body)
+            | Stmt::Lock { body, .. }
+            | Stmt::Arena { body, .. }
+            | Stmt::With { body, .. } => {
+                slots += count_stmt_local_slots(body, seen);
+            }
+            Stmt::TryCatch { try_body, catch_body, .. } => {
+                slots += count_stmt_local_slots(try_body, seen);
+                slots += count_stmt_local_slots(catch_body, seen);
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
 fn verify_deep_code_quality(
     file: &str,
     src_lines: &[String],
@@ -838,7 +922,8 @@ fn verify_deep_code_quality(
     diags: &mut Vec<Diagnostic>,
 ) {
     let global_names: HashSet<String> = m.globals.iter().map(|g| g.name.clone()).collect();
-    let mut mod_scope_symbols = global_known_symbols.clone();
+    // Zero-clone module-only local symbol table (O(|module|) instead of O(N^2)!)
+    let mut mod_scope_symbols: HashSet<String> = HashSet::new();
     for imp in &m.imports {
         mod_scope_symbols.insert(imp.binding().to_string());
     }
@@ -854,7 +939,7 @@ fn verify_deep_code_quality(
 
     for f in &m.functions {
         let fn_line = locate_line(src_lines, &format!("fn {}", f.name), 1);
-        analyze_function(file, src_lines, fn_line, None, f, &global_names, &mod_scope_symbols, fn_arities, diags);
+        analyze_function(file, src_lines, fn_line, None, f, &global_names, global_known_symbols, &mod_scope_symbols, fn_arities, diags);
     }
     for t in &m.types {
         let mut type_scope = mod_scope_symbols.clone();
@@ -866,14 +951,13 @@ fn verify_deep_code_quality(
         }
         for meth in &t.methods {
             let fn_line = locate_line(src_lines, &format!("fn {}", meth.name), 1);
-            analyze_function(file, src_lines, fn_line, Some(&t.name), meth, &global_names, &type_scope, fn_arities, diags);
+            analyze_function(file, src_lines, fn_line, Some(&t.name), meth, &global_names, global_known_symbols, &type_scope, fn_arities, diags);
         }
     }
     for h in &m.hooks {
         let fn_line = locate_line(src_lines, &format!("fn {}", h.function.name), 1);
-        analyze_function(file, src_lines, fn_line, Some("hook"), &h.function, &global_names, &mod_scope_symbols, fn_arities, diags);
+        analyze_function(file, src_lines, fn_line, Some("hook"), &h.function, &global_names, global_known_symbols, &mod_scope_symbols, fn_arities, diags);
     }
-    // Verify ALL inline `test "name":` blocks too!
     for test in &m.tests {
         let test_line = locate_line(src_lines, &test.name, 1);
         let synth = FunctionDef {
@@ -893,7 +977,7 @@ fn verify_deep_code_quality(
             deleted_reason: None,
             deprecated_reason: None,
         };
-        analyze_function(file, src_lines, test_line, None, &synth, &global_names, &mod_scope_symbols, fn_arities, diags);
+        analyze_function(file, src_lines, test_line, None, &synth, &global_names, global_known_symbols, &mod_scope_symbols, fn_arities, diags);
     }
 }
 
@@ -905,7 +989,8 @@ fn analyze_function(
     owner: Option<&str>,
     f: &FunctionDef,
     global_names: &HashSet<String>,
-    known_symbols: &HashSet<String>,
+    global_known_symbols: &HashSet<String>,
+    mod_symbols: &HashSet<String>,
     fn_arities: &HashMap<String, FnArity>,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -918,6 +1003,53 @@ fn analyze_function(
         lower == "ondraw" || lower == "draw" || lower.contains("drawframe") || lower.contains("renderframe")
     };
     let is_main_thread = f.thread_affinity == Some(ThreadAffinity::MainThread);
+
+    // DEX002: Predict parameter register overflow BEFORE build!
+    let mut param_slots: usize = if f.takes_self { 1 } else { 0 };
+    for p in &f.params {
+        param_slots += match p.param_type {
+            Type::I64 | Type::F64 => 2,
+            _ => 1,
+        };
+    }
+    if param_slots > 55 {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "DEX002".to_string(),
+            category: "dex".to_string(),
+            file: file.to_string(),
+            line: fn_line,
+            col: 1,
+            message: format!(
+                "Function '{}' requires {} parameter register slots (max 55 in DEX u8 param window)",
+                full_name, param_slots
+            ),
+            hint: Some("Group parameters into a `struct` to reduce parameter register pressure.".to_string()),
+            snippet: None,
+            widget_id: None,
+        });
+    }
+
+    // DEX001: Predict local register overflow BEFORE build (Fixes #28!)
+    let mut seen_locals_count = HashSet::new();
+    let local_slots = count_stmt_local_slots(&f.body, &mut seen_locals_count);
+    if local_slots >= 196 || local_slots + param_slots > 248 {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "DEX001".to_string(),
+            category: "dex".to_string(),
+            file: file.to_string(),
+            line: fn_line,
+            col: 1,
+            message: format!(
+                "Function '{}' declares ~{} local register slots (+ {} params), exceeding Dalvik u8 register limit",
+                full_name, local_slots, param_slots
+            ),
+            hint: Some("Split this function into smaller helper functions.".to_string()),
+            snippet: None,
+            widget_id: None,
+        });
+    }
 
     // FLOW002: Non-void function must have a guaranteed return path (recognizes inline `asm: return`!)
     if !matches!(f.return_type, Type::Void | Type::Inferred)
@@ -962,7 +1094,7 @@ fn analyze_function(
     let mut acquired_resources: Vec<(String, String)> = Vec::new();
     let mut closed_resources: HashSet<String> = HashSet::new();
     let mut declared_locals: HashSet<String> = HashSet::new();
-    let mut visible_vars: HashSet<String> = known_symbols.clone();
+    let mut visible_vars = SymbolScope::new(global_known_symbols, mod_symbols);
     for p in &f.params {
         visible_vars.insert(p.name.clone());
     }
@@ -1097,7 +1229,7 @@ fn analyze_stmt_list(
     acquired_resources: &mut Vec<(String, String)>,
     closed_resources: &mut HashSet<String>,
     declared_locals: &mut HashSet<String>,
-    visible_vars: &mut HashSet<String>,
+    visible_vars: &mut SymbolScope<'_>,
     used_idents: &mut HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -1248,6 +1380,21 @@ fn analyze_stmt_list(
                         global_names, fn_arities, &mut else_nulls, &mut else_lens, acquired_resources,
                         &mut else_closed, declared_locals, &mut else_vis, used_idents, diags,
                     );
+                    // Merge null_vars accurately across if/else (Fixes #23 & #24!):
+                    // A variable is definitely null after if/else iff it is null at the end of EVERY non-returning branch.
+                    let then_rets = stmts_definitely_return(then_branch);
+                    let else_rets = stmts_definitely_return(eb);
+                    if then_rets && !else_rets {
+                        *null_vars = else_nulls;
+                    } else if else_rets && !then_rets {
+                        *null_vars = then_nulls;
+                    } else {
+                        let merged: HashSet<String> = then_nulls
+                            .intersection(&else_nulls)
+                            .cloned()
+                            .collect();
+                        *null_vars = merged;
+                    }
                     // Merge array_lengths conservatively: keep only variables whose length matches in BOTH branches
                     array_lengths.retain(|k, v| then_lens.get(k) == Some(v) && else_lens.get(k) == Some(v));
                     for (k, &v) in &then_lens {
@@ -1280,10 +1427,12 @@ fn analyze_stmt_list(
                             closed_resources.insert(res_var.clone());
                         }
                     }
-                    if stmts_definitely_return(then_branch) && stmts_definitely_return(eb) {
+                    if then_rets && else_rets {
                         terminated = true;
                     }
                 } else {
+                    // Single-branch `if`: keep only variables definitely null on BOTH paths (before & after `then`)
+                    null_vars.retain(|k| then_nulls.contains(k));
                     // Single-branch `if`: invalidate array lengths mutated inside `then`
                     array_lengths.retain(|k, v| then_lens.get(k) == Some(v));
                 }
@@ -1551,19 +1700,17 @@ fn analyze_expr(
     null_vars: &HashSet<String>,
     array_lengths: &HashMap<String, usize>,
     closed_resources: &mut HashSet<String>,
-    visible_vars: &HashSet<String>,
+    visible_vars: &SymbolScope<'_>,
     used_idents: &mut HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     match expr {
         Expr::Ident(name) => {
             used_idents.insert(name.clone());
-            // TYPE006: Undefined variable detection BEFORE build!
-            // Ignore capitalized Java/package roots and internal desugared `__when_*` temps
-            let starts_upper = name.chars().next().map_or(false, |c| c.is_ascii_uppercase());
-            if !starts_upper
-                && !name.starts_with("__")
+            // TYPE006: Undefined variable/symbol detection BEFORE build (catches capitalized `MissingValue` too — Fixes #26!)
+            if !name.starts_with("__")
                 && !matches!(name.as_str(), "android" | "java" | "javax" | "org" | "com" | "io" | "std" | "synvra" | "kotlin")
+                && !BUILTIN_TYPE_SYMBOLS.contains(&name.as_str())
                 && !visible_vars.contains(name)
             {
                 diags.push(Diagnostic {
@@ -1573,8 +1720,8 @@ fn analyze_expr(
                     file: file.to_string(),
                     line: locate_line(src_lines, name, fn_line),
                     col: 1,
-                    message: format!("Undefined variable '{}' in '{}'", name, fn_name),
-                    hint: Some(format!("Declare `val {} = ...` or add `{}` as a parameter/import.", name, name)),
+                    message: format!("Undefined variable or symbol '{}' in '{}'", name, fn_name),
+                    hint: Some(format!("Declare `val {} = ...` or import/define `{}`.", name, name)),
                     snippet: None,
                     widget_id: None,
                 });
@@ -1758,6 +1905,7 @@ fn analyze_expr(
             }
         }
         Expr::Call { callee, args } => {
+            let mut flagged_null_callee = false;
             let call_key = match callee.as_ref() {
                 Expr::Ident(n) => Some(n.clone()),
                 Expr::MemberAccess { object, member } => {
@@ -1780,6 +1928,7 @@ fn analyze_expr(
                             }
                         }
                         if null_vars.contains(obj) {
+                            flagged_null_callee = true;
                             diags.push(Diagnostic {
                                 severity: Severity::Error,
                                 code: "SAFE001".to_string(),
@@ -1899,13 +2048,20 @@ fn analyze_expr(
             }
 
             // Do not flag function names as undefined variables if they're callees (checked via arity/imports)
-            if !matches!(callee.as_ref(), Expr::Ident(_)) {
+            // Also skip re-entering MemberAccess if SAFE001 was already emitted for this null receiver (Fixes #25!)
+            if !flagged_null_callee && !matches!(callee.as_ref(), Expr::Ident(_)) {
                 analyze_expr(
                     file, src_lines, fn_line, fn_name, callee, loop_depth, is_draw_fn, is_main_thread,
                     fn_arities, null_vars, array_lengths, closed_resources, visible_vars, used_idents, diags,
                 );
             } else if let Expr::Ident(cname) = callee.as_ref() {
                 used_idents.insert(cname.clone());
+            } else if flagged_null_callee {
+                if let Expr::MemberAccess { object, .. } = callee.as_ref() {
+                    if let Expr::Ident(obj) = object.as_ref() {
+                        used_idents.insert(obj.clone());
+                    }
+                }
             }
             for a in args {
                 analyze_expr(
@@ -2358,12 +2514,18 @@ fn verify_embed_paths(
     for g in &module.globals {
         scan_expr_embeds(file, base_dir, &g.value, diags);
     }
+    for s in &module.init_stmts {
+        scan_stmt_embeds(file, base_dir, s, diags);
+    }
     for f in &module.functions {
         for s in &f.body {
             scan_stmt_embeds(file, base_dir, s, diags);
         }
     }
     for t in &module.types {
+        for s in &t.static_init_stmts {
+            scan_stmt_embeds(file, base_dir, s, diags);
+        }
         for m in &t.methods {
             for s in &m.body {
                 scan_stmt_embeds(file, base_dir, s, diags);
@@ -2524,8 +2686,12 @@ pub fn collect_embed_paths(module: &Module, base_dir: Option<&Path>) -> Vec<Path
         }
     }
     for g in &module.globals { visit_e(&g.value, base_dir, &mut out); }
+    for s in &module.init_stmts { visit_s(s, base_dir, &mut out); }
     for f in &module.functions { for s in &f.body { visit_s(s, base_dir, &mut out); } }
-    for t in &module.types { for m in &t.methods { for s in &m.body { visit_s(s, base_dir, &mut out); } } }
+    for t in &module.types {
+        for s in &t.static_init_stmts { visit_s(s, base_dir, &mut out); }
+        for m in &t.methods { for s in &m.body { visit_s(s, base_dir, &mut out); } }
+    }
     out
 }
 
@@ -2711,13 +2877,14 @@ fn to_snake_case(s: &str) -> String {
     out
 }
 
-/// Continuously watches a directory for `.syn` / `.synvra` edits (including file deletion cleanup!).
+/// Continuously watches a directory for `.syn`/`.synvra` AND referenced `embed()` / `stub` edits or deletions!
 pub fn watch_directory(dir: &Path, stubs: &[PathBuf], opts: &VerifyOptions) -> Result<(), String> {
     println!(
         "Synvra live verifier watching '{}' -> .synvra/{{diagnostics.json,preview.txt,preview.png,status.txt}} (Ctrl+C to stop)",
         dir.display()
     );
     let mut last_fingerprints: HashMap<PathBuf, u64> = HashMap::new();
+    let mut tracked_aux_paths: HashSet<PathBuf> = HashSet::new();
     let mut had_files = false;
 
     loop {
@@ -2728,12 +2895,17 @@ pub fn watch_directory(dir: &Path, stubs: &[PathBuf], opts: &VerifyOptions) -> R
                 current.insert(f.clone(), fnv1a_64(&bytes));
             }
         }
+        // Also fingerprint tracked embedded assets & stubs (0 = missing/deleted!)
+        for aux in &tracked_aux_paths {
+            let h = fs::read(aux).map(|b| fnv1a_64(&b)).unwrap_or(0);
+            current.insert(aux.clone(), h);
+        }
 
         if current != last_fingerprints || (files.is_empty() && had_files) {
-            last_fingerprints = current;
             if files.is_empty() {
                 had_files = false;
-                let empty_report = VerificationReport {
+                tracked_aux_paths.clear();
+                let mut empty_report = VerificationReport {
                     files: vec![],
                     diagnostics: vec![],
                     previews: vec![],
@@ -2745,12 +2917,37 @@ pub fn watch_directory(dir: &Path, stubs: &[PathBuf], opts: &VerifyOptions) -> R
                 println!("Synvra watch: no .syn/.synvra files remain (cleared .synvra/ artifacts)");
             } else {
                 had_files = true;
-                let report = verify_files(&files, stubs, opts);
+                // Refresh tracked embed() and stub paths from current sources
+                tracked_aux_paths.clear();
+                for s in stubs {
+                    tracked_aux_paths.insert(s.clone());
+                }
+                for f in &files {
+                    if let Ok(src) = fs::read_to_string(f) {
+                        if let Ok(toks) = Lexer::new(&src).tokenize() {
+                            if let Ok(m) = SynvraParser::new(toks).parse_module("WatchMod") {
+                                for ep in collect_embed_paths(&m, f.parent()) {
+                                    tracked_aux_paths.insert(ep);
+                                }
+                                for sh in &m.stub_hints {
+                                    tracked_aux_paths.insert(resolve_relative(sh, f.parent()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for aux in &tracked_aux_paths {
+                    let h = fs::read(aux).map(|b| fnv1a_64(&b)).unwrap_or(0);
+                    current.insert(aux.clone(), h);
+                }
+
+                let mut report = verify_files(&files, stubs, opts);
                 if let Err(e) = report.write_live_artifacts(dir, opts.no_preview) {
                     eprintln!("[synvra watch warning] {}", e);
                 }
                 print!("{}", report.render_human(opts.profile));
             }
+            last_fingerprints = current;
         }
 
         std::thread::sleep(Duration::from_millis(200));
@@ -2794,16 +2991,82 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Fast zero-reparse static safety pass called by `synvra build` for 100% build/verify parity
+/// on out-of-bounds indices (`SAFE002`), definite null derefs (`SAFE001`), div-by-zero (`FLOW005`),
+/// and DEX register limit overflow (`DEX001`/`DEX002`).
+pub fn check_parsed_modules_safety(paths: &[PathBuf], modules: &[Module]) -> Vec<Diagnostic> {
+    let mut fn_arities: HashMap<String, FnArity> = HashMap::new();
+    let mut global_known_symbols: HashSet<String> = HashSet::new();
+    for m in modules {
+        global_known_symbols.insert(m.name.clone());
+        if let Some(ref mc) = m.module_class {
+            global_known_symbols.insert(mc.clone());
+        }
+        for f in &m.functions {
+            global_known_symbols.insert(f.name.clone());
+            let min_args = f.params.iter().filter(|p| p.default_value.is_none()).count();
+            fn_arities.insert(
+                f.name.clone(),
+                FnArity {
+                    min_args,
+                    max_args: f.params.len(),
+                    deleted: f.deleted_reason.clone(),
+                    deprecated: f.deprecated_reason.clone(),
+                },
+            );
+        }
+        for g in &m.globals {
+            global_known_symbols.insert(g.name.clone());
+        }
+        for t in &m.types {
+            global_known_symbols.insert(t.name.clone());
+        }
+        for u in &m.ui_decls {
+            global_known_symbols.insert(u.name.clone());
+        }
+        for n in &m.native_libs {
+            global_known_symbols.insert(n.alias.clone());
+        }
+    }
+    let mut all_diags = Vec::new();
+    let empty_lines: &[String] = &[];
+    for (path, m) in paths.iter().zip(modules.iter()) {
+        let fstr = path.display().to_string();
+        verify_deep_code_quality(&fstr, empty_lines, m, &fn_arities, &global_known_symbols, &mut all_diags);
+    }
+    all_diags
+        .into_iter()
+        .filter(|d| {
+            d.severity == Severity::Error
+                && matches!(
+                    d.code.as_str(),
+                    "SAFE001" | "SAFE002" | "FLOW005" | "DEX001" | "DEX002"
+                )
+        })
+        .collect()
+}
+
 /// Detailed diagnostic code explanation for AI agents & developers (`synvra explain <CODE>`).
 pub fn explain_code(code: &str) -> String {
     match code.to_ascii_uppercase().as_str() {
         "SYN001" => "SYN001 (Syntax / Encoding Error)\nTriggered when a file has invalid UTF-8 or invalid Synvra syntax.\nFix: Ensure valid UTF-8 encoding, balanced colons/braces, and matching indentation.".to_string(),
         "TYPE001" => "TYPE001 (Incompatible Return Type)\nTriggered when a function returns a value incompatible with its declared return type (e.g. returning a String from `-> i32`).\nFix: Return a matching type or update the function signature.".to_string(),
-        "TYPE006" => "TYPE006 (Undefined Variable)\nTriggered when referencing a local variable that was never declared in scope.\nFix: Declare it with `val x = ...` or pass it as a function parameter.".to_string(),
+        "TYPE002" => "TYPE002 (Narrowing / Numeric Precision Loss)\nTriggered when implicitly narrowing a wider numeric type (e.g. f64/i64 -> i32) without an explicit `as` cast.\nFix: Add an explicit cast (e.g. `val x = big as i32`) or keep wider precision.".to_string(),
+        "TYPE003" | "TYPE009" => "TYPE003 / TYPE009 (Incompatible Argument Type)\nTriggered when passing an argument whose type is incompatible with the callee's parameter type (e.g. passing `str` to `i32`).\nFix: Pass a value of the declared parameter type or convert explicitly.".to_string(),
+        "TYPE006" => "TYPE006 (Undefined Variable or Symbol)\nTriggered when referencing a variable, constant, or type that is neither declared in scope nor imported.\nFix: Declare it with `val x = ...`, pass it as a parameter, or add an `import`.".to_string(),
         "TYPE007" => "TYPE007 (Incompatible Conditional Branch Types)\nTriggered when `if cond: a else: b` returns incompatible types (e.g. number vs string).\nFix: Make both branches evaluate to the same type.".to_string(),
-        "DEX001" => "DEX001 (Register Limit Exceeded)\nTriggered when a single DEX method allocates >= 200 local/temp registers (Dalvik u8 limit).\nFix: Split the method into smaller helper functions.".to_string(),
+        "TYPE008" => "TYPE008 (Incompatible Variable Assignment Type)\nTriggered when assigning a value whose type conflicts with a variable's declared type (e.g. `a: i32 = \"str\"`).\nFix: Match the assigned expression type to the declared variable type.".to_string(),
+        "DEX001" => "DEX001 (Local Register Limit Exceeded)\nTriggered when a single DEX method allocates >= 196 local/temp registers (or total > 248).\nFix: Split the method into smaller helper functions.".to_string(),
+        "DEX002" => "DEX002 (Parameter Register Limit Exceeded)\nTriggered when a function's parameters exceed 55 Dalvik u8 parameter register slots.\nFix: Group related parameters into a `struct`.".to_string(),
         "AOT001" => "AOT001 (Unsupported Native AOT Construct)\nTriggered when a statement/expression is Android-JVM-specific and cannot lower to C11 Native AOT.\nFix: Compile with `--target dex` or rewrite using portable Synvra primitives.".to_string(),
         "AOT003" => "AOT003 (Missing Cross-Compiler for Target Triple)\nTriggered when `--target native --triple <triple>` cannot find `<triple>-gcc` or clang cross-sysroot.\nFix: Install `<triple>-gcc` (e.g. `aarch64-linux-gnu-gcc`) or omit `--triple` for host native build.".to_string(),
+        "AOT004" => "AOT004 (Missing `main()` Entry Point)\nTriggered when compiling `--target native` without a `main()` function.\nFix: Define `sync fn main(): ...`.".to_string(),
+        "PERF001" => "PERF001 (Deeply Nested Loop)\nTriggered when loop nesting depth reaches >= 3 (O(N^3) risk).\nFix: Flatten loops, precompute indices, or use an IntIntMap/HashMap.".to_string(),
+        "PERF002" => "PERF002 (String Concatenation in Loop)\nTriggered when concatenating strings with `+` inside a loop.\nFix: Accumulate with `StringBuilder`.".to_string(),
+        "PERF003" => "PERF003 (Loop-Invariant Computation)\nTriggered when repeating invariant allocations or work inside a hot loop.\nFix: Hoist invariant calculations outside the loop.".to_string(),
+        "FFI001" | "FFI002" => "FFI001 / FFI002 (Non-FFI-Safe Type)\nTriggered when a `native` function signature uses a non-C-ABI type.\nFix: Use primitives (i32, i64, f32, f64, bool), `str`, or primitive arrays.".to_string(),
+        "FFI003" => "FFI003 (Missing Exported ELF Symbol)\nTriggered when a declared `native` symbol is not exported in the `.so` file's `.dynsym`.\nFix: Check symbol names with `synvra native inspect <lib.so>` or add `extern \"C\"` / `#[no_mangle]`.".to_string(),
+        "FFI006" => "FFI006 (Incompatible Native Library Architecture / Cross-Compiler Missing)\nTriggered when cross-compiling a `.so` without the matching `<triple>-gcc` or when the output ELF architecture mismatches `--target`.\nFix: Install the target cross-compiler (e.g. `aarch64-linux-gnu-gcc`).".to_string(),
         "CALL002" => "CALL002 (Wrong Argument Count)\nTriggered when calling a function with fewer or more arguments than its `min..=max` arity.\nFix: Pass the exact required number of arguments.".to_string(),
         "CALL003" => "CALL003 (Unconditional Infinite Recursion)\nTriggered when a function calls itself unconditionally on every path.\nFix: Add a base-case `if` or `guard` returning before the recursive call.".to_string(),
         "FLOW001" => "FLOW001 (Unreachable Code)\nTriggered by statements after `return`, `throw`, `break`, or `continue`.\nFix: Remove dead code.".to_string(),
