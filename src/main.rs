@@ -4,6 +4,7 @@ mod codegen;
 mod dex;
 mod lexer;
 mod native;
+mod native_aot;
 mod parser;
 mod pkg;
 mod runtime;
@@ -59,9 +60,12 @@ enum Commands {
         /// Output .dex (or .synpkg when --target bundle) path
         #[arg(short, long, default_value = "classes.dex")]
         output: PathBuf,
-        /// Build target: dex (default) or bundle (.synpkg containing classes.dex + native libs/*.so)
+        /// Build target: dex (default), bundle (.synpkg with classes.dex + native libs/*.so), or native (standalone AOT executable)
         #[arg(long, default_value = "dex")]
         target: String,
+        /// Optional target triple for `--target native` cross-compilation (e.g. aarch64-linux-gnu, x86_64-pc-windows-gnu)
+        #[arg(long)]
+        triple: Option<String>,
         /// Default target Java class name
         #[arg(short, long, default_value = "Main")]
         class_name: String,
@@ -92,15 +96,48 @@ enum Commands {
         /// Emit machine-readable JSON diagnostics and UI layout trees
         #[arg(long, default_value_t = false)]
         json: bool,
+        /// Treat warnings as errors
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
-    /// Render 100% accurate pre-compilation previews of all panels, menus, and screens
+    /// Render 100% accurate pre-compilation previews or screenshots (ascii, json, svg, png) of panels/menus
     Preview {
         /// Input .syn / .synvra source file(s)
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
-        /// Output format: ascii (default) or json
+        /// Output format: ascii (default), json, svg, or png
         #[arg(short, long, default_value = "ascii")]
         format: String,
+        /// Output file path (required for png, optional for svg/json/ascii)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Interactively click buttons, toggle switches, drag sliders, and test routes BEFORE compilation
+    UiTest {
+        /// Input .syn / .synvra source file(s)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Actions to execute (e.g. -a click:btn_apply -a toggle:t_turbo -a slide:s_fps=90 or -a all)
+        #[arg(short = 'a', long = "action")]
+        actions: Vec<String>,
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Automatically fix common UI/panel typos, camelCase props, and duplicate IDs in .syn files
+    Fix {
+        /// Input .syn / .synvra source file(s)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Write fixed files back to disk (without --write, prints dry-run summary)
+        #[arg(long, default_value_t = false)]
+        write: bool,
+    },
+    /// Compile via Native AOT (-O3) and execute immediately at C/Rust native speed
+    Run {
+        /// Input .syn / .synvra source file(s)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
     },
     /// Watch a directory and continuously update .synvra/diagnostics.json and .synvra/preview.txt
     Watch {
@@ -406,6 +443,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             inputs,
             output,
             target,
+            triple,
             class_name,
             stubs,
             contracts,
@@ -464,9 +502,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             // Run instant UI verification before codegen so UI bugs never silently slip into DEX
             let known_fns = ui::collect_known_functions(&modules);
+            let known_ui_targets = ui::collect_known_ui_targets(&modules);
             let mut ui_errors = 0usize;
             for (path, m) in inputs.iter().zip(modules.iter()) {
-                for ud in ui::verify_module_ui(m, &known_fns) {
+                for ud in ui::verify_module_ui_with_targets(m, &known_fns, &known_ui_targets) {
                     if ud.severity == ui::UiSeverity::Error {
                         eprintln!(
                             "UI Error [{}] ({}:{}:{}): {}",
@@ -485,6 +524,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if ui_errors > 0 {
                 return Err(format!("Build aborted: {} UI error(s) detected", ui_errors).into());
+            }
+
+            // Native AOT standalone executable target (`--target native`)
+            if target.eq_ignore_ascii_case("native") || target.eq_ignore_ascii_case("exe") {
+                native_aot::compile_native_executable(&modules, &output, triple.as_deref())?;
+                println!(
+                    "Compiled {} -> native executable {} in {:.2?}",
+                    inputs.len(),
+                    output.display(),
+                    start.elapsed()
+                );
+                return Ok(());
             }
 
             let mut all_stubs = stubs;
@@ -580,6 +631,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             stubs,
             allow_unused_imports,
             json,
+            strict,
         } => {
             let expanded = expand_inputs(&inputs);
             if expanded.is_empty() {
@@ -594,30 +646,161 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 print!("{}", report.render_human());
             }
-            if !report.is_ok() {
-                return Err(format!("Verification failed with {} error(s)", report.error_count()).into());
+            if !report.is_ok() || (strict && !report.is_strict_ok()) {
+                return Err(format!(
+                    "Verification failed with {} error(s), {} warning(s)",
+                    report.error_count(),
+                    report.warning_count()
+                )
+                .into());
             }
         }
-        Commands::Preview { inputs, format } => {
+        Commands::Preview {
+            inputs,
+            format,
+            output,
+        } => {
             let expanded = expand_inputs(&inputs);
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found to preview".into());
             }
-            let mut trees = Vec::new();
-            for path in &expanded {
-                let m = parse_source_file(path)?;
-                for decl in &m.ui_decls {
-                    trees.push(ui::compute_layout(decl));
+            let report = verifier::verify_files(&expanded, &[], true);
+            let err_ids: std::collections::HashSet<String> = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.category.starts_with("ui:"))
+                .flat_map(|d| {
+                    d.message
+                        .split('#')
+                        .skip(1)
+                        .map(|s| {
+                            s.chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                                .collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+
+            let trees = report.previews;
+            if trees.is_empty() && !format.eq_ignore_ascii_case("json") {
+                println!("No panel, menu, screen, dialog, or component declarations found.");
+                return Ok(());
+            }
+
+            match format.to_ascii_lowercase().as_str() {
+                "json" => {
+                    let text = ui::render_json_preview(&trees);
+                    if let Some(out_path) = output {
+                        fs::write(&out_path, &text)?;
+                        println!("Wrote JSON preview -> {}", out_path.display());
+                    } else {
+                        println!("{}", text);
+                    }
+                }
+                "svg" => {
+                    let svg = ui::render::render_svg_preview(&trees[0], &err_ids);
+                    if let Some(out_path) = output {
+                        fs::write(&out_path, &svg)?;
+                        println!("Wrote SVG screenshot -> {} ({} bytes)", out_path.display(), svg.len());
+                    } else {
+                        println!("{}", svg);
+                    }
+                }
+                "png" => {
+                    let png = ui::render::render_png_screenshot(&trees[0], &err_ids);
+                    let out_path = output.unwrap_or_else(|| PathBuf::from("preview.png"));
+                    fs::write(&out_path, &png)?;
+                    println!(
+                        "Wrote PNG screenshot -> {} ({} bytes, {}x{})",
+                        out_path.display(),
+                        png.len(),
+                        trees[0].rect.w,
+                        trees[0].rect.h
+                    );
+                }
+                _ => {
+                    let mut rendered = String::new();
+                    for t in &trees {
+                        rendered.push_str(&ui::render_ascii_preview(t));
+                        rendered.push('\n');
+                    }
+                    if let Some(out_path) = output {
+                        fs::write(&out_path, &rendered)?;
+                        println!("Wrote ASCII preview -> {}", out_path.display());
+                    } else {
+                        print!("{}", rendered);
+                    }
                 }
             }
-            if format.eq_ignore_ascii_case("json") {
-                println!("{}", ui::render_json_preview(&trees));
-            } else if trees.is_empty() {
-                println!("No panel, menu, screen, dialog, or component declarations found.");
+        }
+        Commands::UiTest {
+            inputs,
+            actions,
+            json,
+        } => {
+            let expanded = expand_inputs(&inputs);
+            if expanded.is_empty() {
+                return Err("No .syn / .synvra files found for UI simulation".into());
+            }
+            let mut modules = Vec::new();
+            for p in &expanded {
+                modules.push(parse_source_file(p)?);
+            }
+            let sim = ui::sim::run_ui_simulation(&modules, &actions);
+            if json {
+                println!("{}", sim.to_json());
             } else {
-                for t in &trees {
-                    println!("{}", ui::render_ascii_preview(t));
+                print!("{}", sim.render_human());
+            }
+            if !sim.ok {
+                return Err(format!("UI simulation failed: {} action(s) failed", sim.failed).into());
+            }
+        }
+        Commands::Fix { inputs, write } => {
+            let expanded = expand_inputs(&inputs);
+            if expanded.is_empty() {
+                return Err("No .syn / .synvra files found to fix".into());
+            }
+            let mut total_fixes = 0usize;
+            for p in &expanded {
+                let src = fs::read_to_string(p)?;
+                let (fixed, fixes) = ui::sim::auto_fix_source(&src);
+                if fixes.is_empty() {
+                    println!("No auto-fixes needed for {}", p.display());
+                } else {
+                    total_fixes += fixes.len();
+                    for f in &fixes {
+                        println!("[fix] {}: {}", p.display(), f);
+                    }
+                    if write {
+                        fs::write(p, fixed)?;
+                        println!("Applied {} fix(es) to {}", fixes.len(), p.display());
+                    } else {
+                        println!("Dry-run: pass `--write` to apply {} fix(es) to {}", fixes.len(), p.display());
+                    }
                 }
+            }
+            if total_fixes > 0 && write {
+                let report = verifier::verify_files(&expanded, &[], true);
+                let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                report.write_live_artifacts(&workspace_root);
+                print!("{}", report.render_human());
+            }
+        }
+        Commands::Run { inputs } => {
+            let expanded = expand_inputs(&inputs);
+            if expanded.is_empty() {
+                return Err("No .syn / .synvra files found to run".into());
+            }
+            let modules = check_source_files(&expanded, true)?;
+            let tmp_bin = std::env::temp_dir().join(format!("synvra_run_{}", std::process::id()));
+            native_aot::compile_native_executable(&modules, &tmp_bin, None)?;
+            let status = std::process::Command::new(&tmp_bin).status()?;
+            let _ = fs::remove_file(&tmp_bin);
+            if !status.success() {
+                return Err(format!("Synvra native program exited with status {}", status).into());
             }
         }
         Commands::Watch {

@@ -1,5 +1,9 @@
 //! Declarative UI / Panel / Menu Layout Engine, Deep Static Verifier,
-//! and 100% Deterministic Pre-Compilation Preview Renderer for Synvra.
+//! 100% Deterministic Pre-Compilation Preview Renderer (ASCII/JSON/SVG/PNG),
+//! Interactive Simulator, and Auto-Fixer for Synvra.
+
+pub mod render;
+pub mod sim;
 
 use std::collections::{HashMap, HashSet};
 
@@ -88,6 +92,27 @@ const DIMENSION_PROPS: &[&str] = &[
     "padding", "margin", "gap", "radius", "elevation", "size", "columns",
 ];
 
+pub(crate) const KNOWN_UI_PROPS: &[&str] = &[
+    "id", "title", "text", "label", "subtitle", "placeholder", "hint", "icon", "src", "url",
+    "style", "variant", "align", "justify", "orientation", "direction", "wrap", "weight", "flex",
+    "width", "height", "min_width", "min_height", "max_width", "max_height",
+    "padding", "margin", "gap", "radius", "elevation", "size", "columns", "rows", "span",
+    "bg", "background", "color", "fg", "text_color", "accent", "border_color", "tint", "opacity",
+    "key", "bind", "value", "default", "checked", "selected", "min", "max", "step", "items", "options",
+    "disabled", "enabled", "visible", "hidden", "readonly", "multiline", "password", "scrollable",
+    "on_click", "on_change", "on_submit", "on_select", "on_close", "on_open", "action", "route",
+    "tag", "tooltip", "description", "badge",
+];
+
+pub(crate) fn closest_prop(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    KNOWN_UI_PROPS
+        .iter()
+        .copied()
+        .min_by_key(|cand| edit_distance(&lower, cand))
+        .filter(|cand| edit_distance(&lower, cand) <= 3)
+}
+
 fn expr_to_display(expr: &Expr) -> String {
     match expr {
         Expr::Literal(Literal::String(s)) => s.clone(),
@@ -149,7 +174,7 @@ fn is_valid_hex_color(s: &str) -> bool {
     }
 }
 
-fn closest_widget(name: &str) -> Option<&'static str> {
+pub(crate) fn closest_widget(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     KNOWN_WIDGETS
         .iter()
@@ -204,8 +229,29 @@ pub fn collect_known_functions(modules: &[Module]) -> HashSet<String> {
     fns
 }
 
+/// Collects all declared UI screen/panel/menu/dialog/component names across modules.
+pub fn collect_known_ui_targets(modules: &[Module]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for m in modules {
+        for u in &m.ui_decls {
+            names.insert(u.name.clone());
+        }
+    }
+    names
+}
+
 /// Deep static verification of all `panel`, `menu`, `screen`, `dialog`, `component` declarations.
+#[allow(dead_code)]
 pub fn verify_module_ui(module: &Module, known_functions: &HashSet<String>) -> Vec<UiDiagnostic> {
+    let local_ui: HashSet<String> = module.ui_decls.iter().map(|u| u.name.clone()).collect();
+    verify_module_ui_with_targets(module, known_functions, &local_ui)
+}
+
+pub fn verify_module_ui_with_targets(
+    module: &Module,
+    known_functions: &HashSet<String>,
+    known_ui_targets: &HashSet<String>,
+) -> Vec<UiDiagnostic> {
     let mut diags = Vec::new();
     let mut seen_decl_names = HashSet::new();
 
@@ -234,16 +280,17 @@ pub fn verify_module_ui(module: &Module, known_functions: &HashSet<String>) -> V
             });
         }
 
-        validate_props(&decl.name, &decl.props, known_functions, &mut diags);
+        validate_props(&decl.name, &decl.props, known_functions, known_ui_targets, &mut diags);
 
         let mut seen_ids: HashMap<String, usize> = HashMap::new();
         for child in &decl.children {
-            verify_node(&decl.name, child, known_functions, &mut seen_ids, &mut diags);
+            verify_node(&decl.name, child, 1, known_functions, known_ui_targets, &mut seen_ids, &mut diags);
         }
 
-        // Compute deterministic layout and check for overflow
+        // Compute deterministic layout and check for overflow + geometry collisions/misalignment/clipping
         let tree = compute_layout(decl);
         check_layout_overflow(&decl.name, &tree.rect, &tree.children, decl.line, &mut diags);
+        sim::check_geometry_issues(&decl.name, &tree.children, decl.line, &mut diags);
     }
 
     diags
@@ -253,9 +300,13 @@ fn validate_props(
     ui_name: &str,
     props: &[UiProp],
     known_functions: &HashSet<String>,
+    known_ui_targets: &HashSet<String>,
     diags: &mut Vec<UiDiagnostic>,
 ) {
     let mut seen_keys = HashSet::new();
+    let mut bg_color: Option<(String, usize, usize)> = None;
+    let mut fg_color: Option<(String, usize, usize)> = None;
+
     for p in props {
         if !seen_keys.insert(p.key.as_str()) {
             diags.push(UiDiagnostic {
@@ -267,6 +318,39 @@ fn validate_props(
                 message: format!("Duplicate property '{}' on widget", p.key),
                 hint: Some(format!("Remove the duplicate '{}' property.", p.key)),
             });
+        }
+
+        // UI022: Unknown property name (catches typos like `onClick`, `lable`, `witdh`)
+        if !KNOWN_UI_PROPS.contains(&p.key.as_str()) {
+            let hint = closest_prop(&p.key)
+                .map(|s| format!("Did you mean '{}'?", s))
+                .unwrap_or_else(|| "Use a standard Synvra UI property (id, text, label, width, height, bg, color, on_click, on_change, key, route).".to_string());
+            diags.push(UiDiagnostic {
+                severity: UiSeverity::Error,
+                code: "UI022".to_string(),
+                ui_name: ui_name.to_string(),
+                line: p.line,
+                col: p.col,
+                message: format!("Unknown UI property '{}'", p.key),
+                hint: Some(hint),
+            });
+        }
+
+        // UI023: Verify `route: "TargetScreen"` references an existing panel/menu/screen/dialog
+        if p.key == "route" {
+            if let Some(target) = expr_as_str(&p.value) {
+                if !target.trim().is_empty() && !known_ui_targets.is_empty() && !known_ui_targets.contains(&target) {
+                    diags.push(UiDiagnostic {
+                        severity: UiSeverity::Error,
+                        code: "UI023".to_string(),
+                        ui_name: ui_name.to_string(),
+                        line: p.line,
+                        col: p.col,
+                        message: format!("Navigation route '{}' does not match any declared panel/menu/screen/dialog", target),
+                        hint: Some(format!("Declare `screen {}(...):` or fix the route name.", target)),
+                    });
+                }
+            }
         }
 
         if COLOR_PROPS.contains(&p.key.as_str()) {
@@ -281,6 +365,13 @@ fn validate_props(
                         message: format!("Invalid color value '{}' for property '{}'", c, p.key),
                         hint: Some("Use #RGB, #RRGGBB, #AARRGGBB, or a semantic token (primary, surface, danger, transparent).".to_string()),
                     });
+                } else {
+                    let norm = c.to_ascii_lowercase();
+                    if matches!(p.key.as_str(), "bg" | "background") {
+                        bg_color = Some((norm, p.line, p.col));
+                    } else if matches!(p.key.as_str(), "color" | "fg" | "text_color") {
+                        fg_color = Some((norm, p.line, p.col));
+                    }
                 }
             }
         }
@@ -356,15 +447,44 @@ fn validate_props(
             }
         }
     }
+
+    // UI026: Invisible text check when bg and foreground/text_color are identical
+    if let (Some((bg, _, _)), Some((fg, fl, fc))) = (bg_color, fg_color) {
+        if bg == fg && bg != "transparent" {
+            diags.push(UiDiagnostic {
+                severity: UiSeverity::Warning,
+                code: "UI026".to_string(),
+                ui_name: ui_name.to_string(),
+                line: fl,
+                col: fc,
+                message: format!("Background and text color are identical ('{}') — text will be invisible", fg),
+                hint: Some("Choose contrasting background and text colors (WCAG contrast >= 4.5:1).".to_string()),
+            });
+        }
+    }
 }
 
 fn verify_node(
     ui_name: &str,
     node: &UiNode,
+    depth: usize,
     known_functions: &HashSet<String>,
+    known_ui_targets: &HashSet<String>,
     seen_ids: &mut HashMap<String, usize>,
     diags: &mut Vec<UiDiagnostic>,
 ) {
+    // UI028: Excessive UI nesting depth (> 10 levels) hurts Android view inflation performance
+    if depth > 10 {
+        diags.push(UiDiagnostic {
+            severity: UiSeverity::Warning,
+            code: "UI028".to_string(),
+            ui_name: ui_name.to_string(),
+            line: node.line,
+            col: node.col,
+            message: format!("UI widget '{}' is nested {} levels deep (> 10)", node.widget, depth),
+            hint: Some("Flatten layout hierarchy or extract a reusable `component` to keep 60/120fps inflation fast.".to_string()),
+        });
+    }
     if !KNOWN_WIDGETS.contains(&node.widget.as_str()) {
         let hint = closest_widget(&node.widget)
             .map(|s| format!("Did you mean '{}'?", s))
@@ -408,7 +528,68 @@ fn verify_node(
         }
     }
 
-    validate_props(ui_name, &node.props, known_functions, diags);
+    validate_props(ui_name, &node.props, known_functions, known_ui_targets, diags);
+
+    // UI024: Interactive/stateful controls should have an id for reliable binding & testing
+    if (INTERACTIVE_ACTION_WIDGETS.contains(&node.widget.as_str())
+        || STATEFUL_WIDGETS.contains(&node.widget.as_str()))
+        && get_prop(&node.props, "id").is_none()
+    {
+        diags.push(UiDiagnostic {
+            severity: UiSeverity::Warning,
+            code: "UI024".to_string(),
+            ui_name: ui_name.to_string(),
+            line: node.line,
+            col: node.col,
+            message: format!("Interactive widget '{}' has no 'id' property", node.widget),
+            hint: Some("Add a unique `id: \"...\"` for deterministic state binding and automated UI testing.".to_string()),
+        });
+    }
+
+    // UI025: Touch target accessibility check (Android/MD3 minimum ~36-48dp)
+    if INTERACTIVE_ACTION_WIDGETS.contains(&node.widget.as_str())
+        || matches!(node.widget.as_str(), "toggle" | "switch" | "checkbox" | "radio")
+    {
+        for dim in ["width", "height"] {
+            if let Some(p) = get_prop(&node.props, dim) {
+                if let Some(v) = expr_as_i32(&p.value) {
+                    if v > 0 && v < 36 {
+                        diags.push(UiDiagnostic {
+                            severity: UiSeverity::Warning,
+                            code: "UI025".to_string(),
+                            ui_name: ui_name.to_string(),
+                            line: p.line,
+                            col: p.col,
+                            message: format!(
+                                "Interactive widget '{}' has small touch target {}={}px (< 36px)",
+                                node.widget, dim, v
+                            ),
+                            hint: Some("Use at least 40-48px for comfortable touch targets.".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // UI027: Input widgets should have placeholder/hint/label
+    if matches!(node.widget.as_str(), "input" | "textarea") {
+        let has_prompt = node
+            .props
+            .iter()
+            .any(|p| matches!(p.key.as_str(), "placeholder" | "hint" | "label" | "title"));
+        if !has_prompt {
+            diags.push(UiDiagnostic {
+                severity: UiSeverity::Warning,
+                code: "UI027".to_string(),
+                ui_name: ui_name.to_string(),
+                line: node.line,
+                col: node.col,
+                message: format!("Input widget '{}' has no label, placeholder, or hint", node.widget),
+                hint: Some("Add `label: \"...\"` or `placeholder: \"...\"` so users know what to enter.".to_string()),
+            });
+        }
+    }
 
     // Interactive buttons must have an action/handler/route
     if INTERACTIVE_ACTION_WIDGETS.contains(&node.widget.as_str()) {
@@ -524,7 +705,7 @@ fn verify_node(
     }
 
     for child in &node.children {
-        verify_node(ui_name, child, known_functions, seen_ids, diags);
+        verify_node(ui_name, child, depth + 1, known_functions, known_ui_targets, seen_ids, diags);
     }
 }
 

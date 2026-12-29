@@ -2100,10 +2100,235 @@ fn visit_insn_regs(
     is_ref_cmp: bool,
     f: &mut dyn FnMut(u8, bool, bool, bool),
 ) {
-    let mut copy = insn.clone();
-    visit_insn_regs_mut(&mut copy, is_ref_cmp, &mut |reg, is_use, is_def, is_ref| {
-        f(*reg, is_use, is_def, is_ref);
-    });
+    match insn {
+        Insn::Move { dst, src } | Insn::MoveWide { dst, src } => {
+            f(*src, true, false, false);
+            f(*dst, false, true, false);
+        }
+        Insn::MoveObject { dst, src } => {
+            f(*src, true, false, true);
+            f(*dst, false, true, true);
+        }
+        Insn::MoveFrom16 { dst, src } | Insn::MoveWideFrom16 { dst, src } => {
+            f(*src as u8, true, false, false);
+            f(*dst, false, true, false);
+        }
+        Insn::MoveObjectFrom16 { dst, src } => {
+            f(*src as u8, true, false, true);
+            f(*dst, false, true, true);
+        }
+        Insn::MoveResult { dst } | Insn::MoveResultWide { dst } => f(*dst, false, true, false),
+        Insn::MoveResultObject { dst } | Insn::MoveException { dst } => f(*dst, false, true, true),
+        Insn::MonitorEnter { reg }
+        | Insn::MonitorExit { reg }
+        | Insn::Throw { reg }
+        | Insn::ReturnObject { reg } => f(*reg, true, false, true),
+        Insn::Return { reg } | Insn::ReturnWide { reg } | Insn::PackedSwitch { reg, .. } => {
+            f(*reg, true, false, false)
+        }
+        Insn::Const4 { reg, .. }
+        | Insn::Const16 { reg, .. }
+        | Insn::Const { reg, .. }
+        | Insn::ConstWide16 { reg, .. }
+        | Insn::ConstWide32 { reg, .. }
+        | Insn::ConstWide { reg, .. } => f(*reg, false, true, false),
+        Insn::ConstString { reg, .. }
+        | Insn::ConstClass { reg, .. }
+        | Insn::NewInstance { reg, .. } => f(*reg, false, true, true),
+        Insn::CheckCast { reg, .. } => f(*reg, true, true, true),
+        Insn::InstanceOf { dst, obj, .. } | Insn::ArrayLength { dst, array: obj } => {
+            f(*obj, true, false, true);
+            f(*dst, false, true, false);
+        }
+        Insn::NewArray { dst, size_reg, .. } => {
+            f(*size_reg, true, false, false);
+            f(*dst, false, true, true);
+        }
+        Insn::Aget { dst, array, index }
+        | Insn::AgetWide { dst, array, index }
+        | Insn::AgetBoolean { dst, array, index }
+        | Insn::AgetByte { dst, array, index }
+        | Insn::AgetChar { dst, array, index }
+        | Insn::AgetShort { dst, array, index } => {
+            f(*array, true, false, true);
+            f(*index, true, false, false);
+            f(*dst, false, true, false);
+        }
+        Insn::AgetObject { dst, array, index } => {
+            f(*array, true, false, true);
+            f(*index, true, false, false);
+            f(*dst, false, true, true);
+        }
+        Insn::Aput { src, array, index }
+        | Insn::AputWide { src, array, index }
+        | Insn::AputBoolean { src, array, index }
+        | Insn::AputByte { src, array, index }
+        | Insn::AputChar { src, array, index }
+        | Insn::AputShort { src, array, index } => {
+            f(*src, true, false, false);
+            f(*array, true, false, true);
+            f(*index, true, false, false);
+        }
+        Insn::AputObject { src, array, index } => {
+            f(*src, true, false, true);
+            f(*array, true, false, true);
+            f(*index, true, false, false);
+        }
+        Insn::IfEq { reg_a, reg_b, .. } | Insn::IfNe { reg_a, reg_b, .. } => {
+            f(*reg_a, true, false, is_ref_cmp);
+            f(*reg_b, true, false, is_ref_cmp);
+        }
+        Insn::IfLt { reg_a, reg_b, .. }
+        | Insn::IfGe { reg_a, reg_b, .. }
+        | Insn::IfGt { reg_a, reg_b, .. }
+        | Insn::IfLe { reg_a, reg_b, .. } => {
+            f(*reg_a, true, false, false);
+            f(*reg_b, true, false, false);
+        }
+        Insn::IfEqz { reg, .. }
+        | Insn::IfNez { reg, .. }
+        | Insn::IfLtz { reg, .. }
+        | Insn::IfGez { reg, .. }
+        | Insn::IfGtz { reg, .. }
+        | Insn::IfLez { reg, .. } => f(*reg, true, false, false),
+        Insn::Sget { reg, .. }
+        | Insn::SgetWide { reg, .. }
+        | Insn::SgetBoolean { reg, .. }
+        | Insn::SgetByte { reg, .. }
+        | Insn::SgetChar { reg, .. }
+        | Insn::SgetShort { reg, .. } => f(*reg, false, true, false),
+        Insn::SgetObject { reg, .. } => f(*reg, false, true, true),
+        Insn::Sput { reg, .. }
+        | Insn::SputWide { reg, .. }
+        | Insn::SputBoolean { reg, .. }
+        | Insn::SputByte { reg, .. }
+        | Insn::SputChar { reg, .. }
+        | Insn::SputShort { reg, .. } => f(*reg, true, false, false),
+        Insn::SputObject { reg, .. } => f(*reg, true, false, true),
+        Insn::Iget { dst, obj, .. }
+        | Insn::IgetWide { dst, obj, .. }
+        | Insn::IgetBoolean { dst, obj, .. }
+        | Insn::IgetByte { dst, obj, .. }
+        | Insn::IgetChar { dst, obj, .. }
+        | Insn::IgetShort { dst, obj, .. } => {
+            f(*obj, true, false, true);
+            f(*dst, false, true, false);
+        }
+        Insn::IgetObject { dst, obj, .. } => {
+            f(*obj, true, false, true);
+            f(*dst, false, true, true);
+        }
+        Insn::Iput { src, obj, .. }
+        | Insn::IputWide { src, obj, .. }
+        | Insn::IputBoolean { src, obj, .. }
+        | Insn::IputByte { src, obj, .. }
+        | Insn::IputChar { src, obj, .. }
+        | Insn::IputShort { src, obj, .. } => {
+            f(*src, true, false, false);
+            f(*obj, true, false, true);
+        }
+        Insn::IputObject { src, obj, .. } => {
+            f(*src, true, false, true);
+            f(*obj, true, false, true);
+        }
+        Insn::InvokeVirtual { params, args, .. }
+        | Insn::InvokeSuper { params, args, .. }
+        | Insn::InvokeDirect { params, args, .. }
+        | Insn::InvokeInterface { params, args, .. } => {
+            let is_refs = invoke_arg_is_ref(true, params);
+            for (idx, &r) in args.iter().enumerate() {
+                let is_r = is_refs.get(idx).copied().unwrap_or(true);
+                f(r, true, false, is_r);
+            }
+        }
+        Insn::InvokeStatic { params, args, .. } => {
+            let is_refs = invoke_arg_is_ref(false, params);
+            for (idx, &r) in args.iter().enumerate() {
+                let is_r = is_refs.get(idx).copied().unwrap_or(true);
+                f(r, true, false, is_r);
+            }
+        }
+        Insn::NegInt { dst, src }
+        | Insn::NegLong { dst, src }
+        | Insn::NegFloat { dst, src }
+        | Insn::NegDouble { dst, src }
+        | Insn::IntToLong { dst, src }
+        | Insn::IntToFloat { dst, src }
+        | Insn::IntToDouble { dst, src }
+        | Insn::LongToInt { dst, src }
+        | Insn::LongToFloat { dst, src }
+        | Insn::LongToDouble { dst, src }
+        | Insn::FloatToInt { dst, src }
+        | Insn::FloatToLong { dst, src }
+        | Insn::FloatToDouble { dst, src }
+        | Insn::DoubleToInt { dst, src }
+        | Insn::DoubleToLong { dst, src }
+        | Insn::DoubleToFloat { dst, src }
+        | Insn::AddIntLit8 { dst, src, .. }
+        | Insn::MulIntLit8 { dst, src, .. }
+        | Insn::DivIntLit8 { dst, src, .. }
+        | Insn::RemIntLit8 { dst, src, .. }
+        | Insn::AndIntLit8 { dst, src, .. }
+        | Insn::OrIntLit8 { dst, src, .. }
+        | Insn::XorIntLit8 { dst, src, .. }
+        | Insn::ShlIntLit8 { dst, src, .. }
+        | Insn::ShrIntLit8 { dst, src, .. }
+        | Insn::UshrIntLit8 { dst, src, .. } => {
+            f(*src, true, false, false);
+            f(*dst, false, true, false);
+        }
+        Insn::AddInt { dst, src1, src2 }
+        | Insn::SubInt { dst, src1, src2 }
+        | Insn::MulInt { dst, src1, src2 }
+        | Insn::DivInt { dst, src1, src2 }
+        | Insn::RemInt { dst, src1, src2 }
+        | Insn::AndInt { dst, src1, src2 }
+        | Insn::OrInt { dst, src1, src2 }
+        | Insn::XorInt { dst, src1, src2 }
+        | Insn::ShlInt { dst, src1, src2 }
+        | Insn::ShrInt { dst, src1, src2 }
+        | Insn::UshrInt { dst, src1, src2 }
+        | Insn::AddLong { dst, src1, src2 }
+        | Insn::SubLong { dst, src1, src2 }
+        | Insn::MulLong { dst, src1, src2 }
+        | Insn::DivLong { dst, src1, src2 }
+        | Insn::RemLong { dst, src1, src2 }
+        | Insn::AndLong { dst, src1, src2 }
+        | Insn::OrLong { dst, src1, src2 }
+        | Insn::XorLong { dst, src1, src2 }
+        | Insn::ShlLong { dst, src1, src2 }
+        | Insn::ShrLong { dst, src1, src2 }
+        | Insn::UshrLong { dst, src1, src2 }
+        | Insn::AddFloat { dst, src1, src2 }
+        | Insn::SubFloat { dst, src1, src2 }
+        | Insn::MulFloat { dst, src1, src2 }
+        | Insn::DivFloat { dst, src1, src2 }
+        | Insn::RemFloat { dst, src1, src2 }
+        | Insn::AddDouble { dst, src1, src2 }
+        | Insn::SubDouble { dst, src1, src2 }
+        | Insn::MulDouble { dst, src1, src2 }
+        | Insn::DivDouble { dst, src1, src2 }
+        | Insn::RemDouble { dst, src1, src2 }
+        | Insn::CmplFloat { dst, src1, src2 }
+        | Insn::CmpgFloat { dst, src1, src2 }
+        | Insn::CmplDouble { dst, src1, src2 }
+        | Insn::CmpgDouble { dst, src1, src2 }
+        | Insn::CmpLong { dst, src1, src2 } => {
+            f(*src1, true, false, false);
+            f(*src2, true, false, false);
+            f(*dst, false, true, false);
+        }
+        Insn::Nop
+        | Insn::ReturnVoid
+        | Insn::Goto { .. }
+        | Insn::Goto16 { .. }
+        | Insn::Goto32 { .. }
+        | Insn::PackedSwitchPayload { .. }
+        | Insn::InvokeVirtualRange { .. }
+        | Insn::InvokeDirectRange { .. }
+        | Insn::InvokeStaticRange { .. }
+        | Insn::InvokeInterfaceRange { .. } => {}
+    }
 }
 
 fn visit_insn_regs_mut(

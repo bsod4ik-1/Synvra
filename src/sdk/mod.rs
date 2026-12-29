@@ -132,7 +132,17 @@ impl StubSource {
                         }
                     }
                 }
-                dex_names.sort();
+                dex_names.sort_by_key(|name| {
+                    let num_str = name
+                        .strip_prefix("classes")
+                        .and_then(|s| s.strip_suffix(".dex"))
+                        .unwrap_or("");
+                    if num_str.is_empty() {
+                        1usize
+                    } else {
+                        num_str.parse::<usize>().unwrap_or(usize::MAX)
+                    }
+                });
                 let mut dexes = Vec::with_capacity(dex_names.len());
                 for dex_name in dex_names {
                     let mut entry = archive
@@ -454,7 +464,6 @@ C android/graphics/Path : java/lang/Object
   M + cubicTo (FFFFFF)V
   M + addRect (FFFFLandroid/graphics/Path$Direction;)V
   M + addRect (Landroid/graphics/RectF;Landroid/graphics/Path$Direction;)V
-  M + addRoundRect (FFFFBFFFLandroid/graphics/Path$Direction;)V
   M + addRoundRect (FFFFFFLandroid/graphics/Path$Direction;)V
   M + addRoundRect (Landroid/graphics/RectF;FFLandroid/graphics/Path$Direction;)V
   M + addRoundRect (Landroid/graphics/RectF;[FLandroid/graphics/Path$Direction;)V
@@ -606,7 +615,12 @@ impl SdkIndex {
                 }
             }
         }
-        if let Ok(builtin_map) = parse_sstub(BUILTIN_CORE_MSTUB) {
+        static BUILTIN_CACHE: std::sync::OnceLock<HashMap<String, JvmClassInfo>> =
+            std::sync::OnceLock::new();
+        let builtin_map = BUILTIN_CACHE
+            .get_or_init(|| parse_sstub(BUILTIN_CORE_MSTUB).unwrap_or_default())
+            .clone();
+        if !builtin_map.is_empty() {
             idx.sources.push(StubSource::Sstub(builtin_map));
         }
         if idx.sources.is_empty() {

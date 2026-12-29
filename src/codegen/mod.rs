@@ -5349,7 +5349,16 @@ impl Codegen {
             },
             Expr::Logical { .. } => self.compile_bool_value(expr, asm),
             Expr::Binary { op, left, right } => {
+                // Constant fold pure integer addition before falling into compile_add_chain
                 if *op == BinaryOp::Add {
+                    if let (Expr::Literal(Literal::Int(lv)), Expr::Literal(Literal::Int(rv))) = (&**left, &**right) {
+                        if *lv >= i32::MIN as i64 && *lv <= i32::MAX as i64
+                            && *rv >= i32::MIN as i64 && *rv <= i32::MAX as i64
+                        {
+                            let sum = (*lv as i32).wrapping_add(*rv as i32);
+                            return self.compile_literal(&Literal::Int(sum as i64), asm);
+                        }
+                    }
                     return self.compile_add_chain(expr, asm);
                 }
                 if matches!(
@@ -5385,7 +5394,20 @@ impl Codegen {
                     }
                 }
 
-                // Peephole 22b `*IntLit8`, algebraic identities, and power-of-2 shift strength reduction
+                // Pure floating-point constant folding
+                if let (Expr::Literal(Literal::Float(lv)), Expr::Literal(Literal::Float(rv))) = (&**left, &**right) {
+                    let folded = match op {
+                        BinaryOp::Sub => Some(*lv - *rv),
+                        BinaryOp::Mul => Some(*lv * *rv),
+                        BinaryOp::Div if *rv != 0.0 => Some(*lv / *rv),
+                        _ => None,
+                    };
+                    if let Some(res) = folded {
+                        return self.compile_literal(&Literal::Float(res), asm);
+                    }
+                }
+
+                // Peephole 22b `*IntLit8`, algebraic identities, and full power-of-2 shift strength reduction
                 if let Expr::Literal(Literal::Int(rv)) = &**right {
                     let l_hint = self.infer_expr_desc(left);
                     if !matches!(l_hint.as_str(), "J" | "F" | "D") {
@@ -5403,11 +5425,18 @@ impl Codegen {
                                     | BinaryOp::Ushr,
                                     0,
                                 )
-                                | (BinaryOp::Mul | BinaryOp::Div, 1) => return Ok(r_left),
+                                | (BinaryOp::Mul | BinaryOp::Div, 1)
+                                | (BinaryOp::And, -1) => return Ok(r_left),
                                 (BinaryOp::Mul | BinaryOp::And, 0) => {
                                     let dst = self.alloc_reg();
                                     self.set_reg_desc(dst, "I");
                                     asm.emit(Insn::Const4 { reg: dst, val: 0 });
+                                    return Ok(dst);
+                                }
+                                (BinaryOp::Mul, -1) => {
+                                    let dst = self.alloc_reg();
+                                    self.set_reg_desc(dst, "I");
+                                    asm.emit(Insn::NegInt { dst, src: r_left });
                                     return Ok(dst);
                                 }
                                 _ => {}
@@ -5416,7 +5445,7 @@ impl Codegen {
                                 BinaryOp::Sub if *rv >= -127 && *rv <= 128 => {
                                     Some(Insn::AddIntLit8 { dst: 0, src: r_left, lit: (-*rv) as i8 })
                                 }
-                                BinaryOp::Mul if *rv > 1 && (*rv as u64).is_power_of_two() && *rv <= 64 => {
+                                BinaryOp::Mul if *rv > 1 && (*rv as u64).is_power_of_two() && *rv <= (1i64 << 30) => {
                                     let shift = (*rv as u32).trailing_zeros() as i8;
                                     Some(Insn::ShlIntLit8 { dst: 0, src: r_left, lit: shift })
                                 }
@@ -7519,7 +7548,7 @@ impl Codegen {
                     .cloned()
             }
             Expr::Unary { op, expr: inner } => match (op, self.eval_comptime_expr(inner)?) {
-                (UnaryOp::Neg, Literal::Int(v)) => Some(Literal::Int((- (v as i32)) as i64)),
+                (UnaryOp::Neg, Literal::Int(v)) => Some(Literal::Int((v as i32).wrapping_neg() as i64)),
                 (UnaryOp::Neg, Literal::Float(v)) => Some(Literal::Float(-v)),
                 (UnaryOp::Not, Literal::Bool(b)) => Some(Literal::Bool(!b)),
                 _ => None,

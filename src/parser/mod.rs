@@ -367,7 +367,28 @@ impl Parser {
     }
 
     fn is_ident_token(kind: &TokenKind) -> bool {
-        Self::token_to_ident(kind).is_some()
+        matches!(
+            kind,
+            TokenKind::Ident(_)
+                | TokenKind::Value
+                | TokenKind::Old
+                | TokenKind::Invariant
+                | TokenKind::Arena
+                | TokenKind::Drop
+                | TokenKind::Asm
+                | TokenKind::Test
+                | TokenKind::Error
+                | TokenKind::Enum
+                | TokenKind::Init
+                | TokenKind::Lock
+                | TokenKind::Stub
+                | TokenKind::Volatile
+                | TokenKind::Comptime
+                | TokenKind::Inline
+                | TokenKind::Assert
+                | TokenKind::Linear
+                | TokenKind::Consume
+        )
     }
 
     fn expect_ident(&mut self, msg: &str) -> Result<String, String> {
@@ -1869,7 +1890,12 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Continue)
             }
-            TokenKind::Try if matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Colon)) => {
+            TokenKind::Try
+                if matches!(
+                    self.peek_next().map(|t| &t.kind),
+                    Some(TokenKind::Colon) | Some(TokenKind::LBrace)
+                ) =>
+            {
                 self.parse_try_catch()
             }
             TokenKind::Lock => {
@@ -1964,10 +1990,12 @@ impl Parser {
                 return Ok(Stmt::Destructure { names, value });
             }
             TokenKind::Ident(s)
-                if (s == "val" || s == "let")
-                    && self.peek_next().map(|t| Self::is_ident_token(&t.kind)).unwrap_or(false) =>
+                if (s == "val" || s == "let" || s == "var")
+                    && (self.peek_next().map(|t| Self::is_ident_token(&t.kind)).unwrap_or(false)
+                        || matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Mut))) =>
             {
                 self.advance();
+                self.match_tok(&TokenKind::Mut);
                 let name = self.expect_ident("Expected variable name")?;
                 let explicit_type = if self.match_tok(&TokenKind::Colon) {
                     Some(self.parse_type()?)
@@ -1976,6 +2004,26 @@ impl Parser {
                 };
                 self.expect(&TokenKind::Eq, "Expected '=' in variable declaration")?;
                 let value = self.parse_expr()?;
+                self.match_tok(&TokenKind::Semicolon);
+                return Ok(Stmt::Assign {
+                    target: name,
+                    explicit_type,
+                    value,
+                });
+            }
+            TokenKind::Mut
+                if self.peek_next().map(|t| Self::is_ident_token(&t.kind)).unwrap_or(false) =>
+            {
+                self.advance();
+                let name = self.expect_ident("Expected variable name")?;
+                let explicit_type = if self.match_tok(&TokenKind::Colon) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::Eq, "Expected '=' in mutable variable declaration")?;
+                let value = self.parse_expr()?;
+                self.match_tok(&TokenKind::Semicolon);
                 return Ok(Stmt::Assign {
                     target: name,
                     explicit_type,
@@ -2702,8 +2750,12 @@ impl Parser {
 
     fn parse_try_catch(&mut self) -> Result<Stmt, String> {
         self.advance(); // 'try'
-        self.expect(&TokenKind::Colon, "Expected ':' after 'try'")?;
-        let try_body = self.parse_block()?;
+        let try_body = if self.check(&TokenKind::LBrace) {
+            self.parse_block()?
+        } else {
+            self.expect(&TokenKind::Colon, "Expected ':' or '{' after 'try'")?;
+            self.parse_block()?
+        };
         self.skip_newlines();
         self.expect(&TokenKind::Catch, "Expected 'catch' after 'try' block")?;
 
@@ -2721,8 +2773,12 @@ impl Parser {
         } else {
             None
         };
-        self.expect(&TokenKind::Colon, "Expected ':' after 'catch'")?;
-        let catch_body = self.parse_block()?;
+        let catch_body = if self.check(&TokenKind::LBrace) {
+            self.parse_block()?
+        } else {
+            self.expect(&TokenKind::Colon, "Expected ':' or '{' after 'catch'")?;
+            self.parse_block()?
+        };
 
         Ok(Stmt::TryCatch {
             try_body,
@@ -3222,23 +3278,33 @@ impl Parser {
         self.skip_newlines();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
             let key_tok = self.peek().clone();
-            let key = self.expect_ident("Expected UI property name")?;
-            if self.match_tok(&TokenKind::Colon) || self.match_tok(&TokenKind::Eq) {
+            // AI-friendly positional string shorthand: e.g. `text("Hello")` or `button("Save", on_click: save)`
+            if matches!(key_tok.kind, TokenKind::StringLit(_) | TokenKind::FString(_)) {
                 let value = self.parse_expr()?;
                 props.push(UiProp {
-                    key,
+                    key: "text".to_string(),
                     value,
                     line: key_tok.line,
                     col: key_tok.col,
                 });
             } else {
-                // Shorthand boolean flag prop, e.g. button(disabled, text: "OK")
-                props.push(UiProp {
-                    key,
-                    value: Expr::Literal(Literal::Bool(true)),
-                    line: key_tok.line,
-                    col: key_tok.col,
-                });
+                let key = self.expect_ident("Expected UI property name")?;
+                if self.match_tok(&TokenKind::Colon) || self.match_tok(&TokenKind::Eq) {
+                    let value = self.parse_expr()?;
+                    props.push(UiProp {
+                        key,
+                        value,
+                        line: key_tok.line,
+                        col: key_tok.col,
+                    });
+                } else {
+                    props.push(UiProp {
+                        key,
+                        value: Expr::Literal(Literal::Bool(true)),
+                        line: key_tok.line,
+                        col: key_tok.col,
+                    });
+                }
             }
             self.skip_newlines();
             if !self.match_tok(&TokenKind::Comma) {

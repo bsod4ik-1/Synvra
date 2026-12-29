@@ -59,44 +59,51 @@ When you see this banner, run `synvra self-update` (or download the latest binar
 Synvra verifies your entire project in **1–5 milliseconds WITHOUT compiling DEX**.
 
 ### Live Self-Check Files (Always Check These!)
-Whenever `synvra watch .` is running in the background (or after any `synvra verify` / `synvra check --json` call), Synvra automatically writes two live files in the workspace root:
-1. **`.synvra/diagnostics.json`** — Machine-readable JSON with `{ ok, errors, warnings, elapsed_ms, files, diagnostics[], ui_previews[] }`. Every diagnostic includes `severity`, `code`, `category`, `file`, `line`, `col`, `message`, and `hint`.
-2. **`.synvra/preview.txt`** — 100% deterministic Unicode wireframe previews of every `panel`, `menu`, `screen`, and `dialog` in the project.
+Whenever `synvra watch .` is running in the background (or after any `synvra verify` / `synvra check --json` call), Synvra automatically writes four live files in the workspace root:
+1. **`.synvra/status.txt`** — Instant one-line summary (`OK errors=0 warnings=0 ...` or `FAIL errors=N ...`).
+2. **`.synvra/diagnostics.json`** — Machine-readable JSON with `{ ok, errors, warnings, elapsed_ms, files, diagnostics[], ui_previews[] }`. Every diagnostic includes `severity`, `code`, `category`, `file`, `line`, `col`, `message`, `snippet`, and `hint`.
+3. **`.synvra/preview.txt`** — 100% deterministic Unicode wireframe previews of every `panel`, `menu`, `screen`, and `dialog`.
+4. **`.synvra/preview.png`** — 100% deterministic visual PNG screenshot of the primary UI panel/menu (overlapping/broken widgets outlined in red!).
 
-### Mandatory AI Agent Loop
-1. Start live background verification once per workspace (optional but recommended):
+### Mandatory AI Agent Self-Healing Loop
+1. Start live background verification once per workspace (optional): `synvra watch . &`
+2. After writing/editing `.syn` files, check `.synvra/diagnostics.json` OR run `synvra verify <file> --json` (add `--strict` to forbid warnings).
+3. Auto-fix common UI/prop/ID typos in 1 command: `synvra fix <file> --write`.
+4. Inspect visual layout BEFORE compilation:
    ```bash
-   synvra watch . &
+   synvra preview <file.syn> --format ascii
+   synvra preview <file.syn> --format png -o preview.png
+   synvra preview <file.syn> --format svg -o preview.svg
    ```
-2. After writing or editing any `.syn` file, either read `.synvra/diagnostics.json` OR run:
+5. Interactively test clicking EVERY button, toggling switches, dragging sliders, filling inputs, and following screen routes BEFORE compilation:
    ```bash
-   synvra verify path/to/file.syn --json
+   synvra ui-test <file.syn> -a all --json
+   # or targeted script:
+   synvra ui-test <file.syn> -a toggle:t_turbo -a slide:s_fps=90 -a click:btn_apply --json
    ```
-3. Before compiling any UI/panel/menu, inspect the exact layout:
+6. Compile instantaneously:
    ```bash
-   synvra preview path/to/file.syn --format ascii
-   # or machine-readable coordinates:
-   synvra preview path/to/file.syn --format json
-   ```
-4. Fix ALL diagnostics (`errors == 0`), then compile instantaneously:
-   ```bash
-   synvra build path/to/file.syn --incremental -o classes.dex
+   synvra build <file.syn> --incremental -o classes.dex          # Android DEX v039
+   synvra build <file.syn> --target bundle -o plugin.synpkg      # DEX + native libs/*.so
+   synvra build <file.syn> --target native -o app_bin            # Native AOT (-O3) binary / .exe
+   synvra run <file.syn>                                         # Instant Native AOT compile + execute
    ```
 
-### What `synvra verify` Checks Automatically
+### Complete Real-Time Self-Verification Codes (35+ Passes)
 | Code | Category | What It Catches Before Compilation |
 | :--- | :--- | :--- |
-| `SYN001` | `syntax` | Lexer / parser errors with exact line, column, and fix hint |
-| `SEM001` | `semantic` | Borrow/move-after-use, linear ownership leaks, `await` in `sync fn`, type/contract errors, `@main_thread`/`@worker` data races, `@delete` calls, unused imports |
-| `PATH001` | `path` | Missing `stub "..."` file on disk |
-| `PATH002` | `path` | Missing `comptime embed("...")` or `comptime embedBytes("...")` asset file on disk |
-| `IMP001` | `import` | Missing sibling `.Module` file |
-| `IMP002` | `import` | Imported JVM/Android class missing from loaded SDK/stubs |
+| `SYN001` | `syntax` | Lexer / parser errors with source snippet, caret, and fix hint |
+| `SEM001` | `semantic` | Borrow/move-after-use, linear ownership leaks, `await` in `sync fn`, contracts, `@main_thread`/`@worker` races, `@delete`, unused imports |
+| `CALL002`–`CALL004` | `call` | Wrong argument count (`min..=max` with defaults), direct unconditional infinite recursion, `@deprecated` calls |
+| `FLOW001`–`FLOW008` | `control-flow` | Unreachable dead code, non-void missing `return`, constant conditions (`if true`/`x == x`), infinite `while true` without exit, division/modulo by `0`, empty `catch` swallowing errors, unused locals, global shadowing |
+| `SAFE001`–`SAFE004` | `safety` | Definite `null` dereference, negative or static out-of-bounds array index (`arr[-1]`, `[1,2][5]`), empty/inverted ranges (`10..5`), empty `asm:` |
+| `MEM001`–`MEM003` | `memory` | Unclosed `Bitmap`/`Cursor`/`Stream`/`Socket` leaks (suggests `defer x.close()`), static `Context`/`Activity`/`View` Android memory leaks, `Paint`/`Path`/`Rect`/`Matrix` allocation inside `onDraw`/loops |
+| `SEC001`–`SEC003` | `security` | Hardcoded API keys/tokens in plaintext (suggests `comptime encrypt(...)`), blocking I/O or `Thread.sleep` on `@main_thread` (Android ANR), duplicate functions/types/globals |
+| `PATH001`–`PATH002` | `path` | Missing `stub "..."` or `comptime embed("...")` / `embedBytes("...")` files on disk |
+| `IMP001`–`IMP002` | `import` | Missing sibling `.Module` file or unknown JVM/Android class in loaded stubs |
 | `HOOK001` | `hook` | `@hook`/`@before`/`@after` target method missing in loaded SDK/stubs |
-| `FFI001`–`FFI002` | `native` | Non-FFI-safe parameter or return type in `native` block |
-| `FFI003` | `native` | Declared C symbol NOT exported by the actual `.so` ELF binary on disk |
-| `FFI004`–`FFI005` | `native` | Missing or invalid `.so` library in `libs/` / `libs/<abi>/` |
-| `UI001`–`UI021` | `ui:<Name>` | Duplicate UI names/IDs, unknown widgets (with typo suggestion), invalid hex colors, negative dimensions, missing `on_click`/`action` on buttons, undefined handler function names, slider `min >= max` or value out of bounds, leaf widgets with children, empty containers, and layout overflow |
+| `FFI001`–`FFI005` | `native` | Non-FFI-safe types, missing `.so` library, or declared symbol NOT exported in actual `.so` ELF `.dynsym` |
+| `UI001`–`UI031` | `ui:<Name>` | Duplicate names/IDs, unknown widgets/props with typo hints, invalid hex colors, invisible `bg == color`, missing `on_click`/`route`, undefined handlers, broken `route` targets, tiny touch targets (`<36px`), slider bounds, deep nesting (`>10`), sibling bounding-box overlaps, misaligned row heights, clipped button labels, overflow |
 
 ---
 
@@ -121,8 +128,12 @@ import .SiblingModule
 ```
 Built-in standard library modules (auto-injected and tree-shaken):
 - `std.sys` — `Sys.nowMs()`, `Sys.nanoTime()`, `Sys.env(k)`, `Sys.prop(k)`, `Sys.cpus()`, `Sys.gc()`, `Sys.unsealHiddenApi()`, `Sys.loadNative(name)`, `Sys.loadNativePath(path)`
+- `std.io` — `Fs.readText(path)`, `Fs.writeText(path, text)`, `Fs.exists(path)`, `Fs.mkdirs(path)`, `Fs.delete(path)`
+- `std.net` — `Http.get(url, timeoutMs)`
+- `std.json` — `Json.escape(s)`, `Json.kvStr(k, v)`, `Json.kvInt(k, v)`, `Json.kvBool(k, v)`
+- `std.android` — `AndroidUi.dpToPx(dp, density)`, `AndroidUi.clampAlpha(a)`, `AndroidUi.isDarkColor(argb)`
 - `std.gfx` — `ColorUtils`, `MD3Components`, `Path`, `Shader` helpers
-- `std.col` — Zero-boxing `IntList`, `FloatList`, `IntIntMap`
+- `std.col` — Zero-boxing `IntList`, `FloatList`, `IntIntMap`, `IntObjMap`, `LruCache`
 - `std.reflect` — Fast cached Java/Android reflection helpers
 - `std.bench` — High-resolution `Bench.measure("label"):` profiling
 

@@ -339,7 +339,21 @@ class IntObjMap:
         return null
 
     sync fn containsKey(key: i32) -> bool:
-        return self.get(key) != null
+        let m = self.mask
+        let idx = IntIntMap.mixHash(key) & m
+        let ks = self.keys
+        let st = self.states
+        let probes = 0
+        let limit = self.cap
+        while probes < limit:
+            let s = st[idx]
+            if s == 0:
+                return false
+            if s == 1 and ks[idx] == key:
+                return true
+            idx = (idx + 1) & m
+            probes = probes + 1
+        return false
 
     sync fn remove(key: i32) -> bool:
         let m = self.mask
@@ -525,10 +539,10 @@ object Reflect:
         return SynvraBridge.setField(target, name, value)
 
     inline sync fn getStaticField(className: String, name: String) -> Object:
-        return SynvraBridge.getStaticField(className, name)
+        return SynvraBridge.getField(className, name)
 
     inline sync fn setStaticField(className: String, name: String, value: Object) -> bool:
-        return SynvraBridge.setStaticField(className, name, value)
+        return SynvraBridge.setField(className, name, value)
 
     sync fn getInt(target: Object, name: String, fallback: i32 = 0) -> i32:
         if target == null:
@@ -558,13 +572,13 @@ object Reflect:
         return fallback
 
     sync fn call0(target: Object, method: String) -> Object:
-        return SynvraBridge.invokeMethod(target, method, [])
+        return SynvraBridge.callMethod(target, method, [])
 
     sync fn call1(target: Object, method: String, a0: Object) -> Object:
-        return SynvraBridge.invokeMethod(target, method, [a0])
+        return SynvraBridge.callMethod(target, method, [a0])
 
     sync fn call2(target: Object, method: String, a0: Object, a1: Object) -> Object:
-        return SynvraBridge.invokeMethod(target, method, [a0, a1])
+        return SynvraBridge.callMethod(target, method, [a0, a1])
 
     sync fn unwrapChain(root: Object, f1: String, f2: String = "", f3: String = "") -> Object:
         if root == null:
@@ -1568,6 +1582,159 @@ object Sys:
 
 const SYS_TYPES: &[&str] = &["Sys"];
 
+pub const STD_IO_SRC: &str = r#"
+package std.io
+
+import java.io.File
+import java.io.FileOutputStream
+import java.io.FileInputStream
+import java.lang.String
+
+object Fs:
+    sync fn exists(path: String) -> bool:
+        val f = File(path)
+        return f.exists()
+
+    sync fn mkdirs(path: String) -> bool:
+        val f = File(path)
+        return f.mkdirs()
+
+    sync fn delete(path: String) -> bool:
+        val f = File(path)
+        return f.delete()
+
+    sync fn writeText(path: String, text: String) -> bool:
+        try:
+            val fos = FileOutputStream(path)
+            defer fos.close()
+            val bytes = text.getBytes()
+            fos.write(bytes)
+            fos.flush()
+            return true
+        catch e:
+            return false
+
+    sync fn readText(path: String) -> String:
+        try:
+            val f = File(path)
+            if not f.exists():
+                return ""
+            val len = f.length() as i32
+            if len <= 0:
+                return ""
+            val buf = newByteArray(len)
+            val fis = FileInputStream(f)
+            defer fis.close()
+            val n = fis.read(buf)
+            if n <= 0:
+                return ""
+            return String(buf, 0, n)
+        catch e:
+            return ""
+"#;
+
+const IO_TYPES: &[&str] = &["Fs"];
+
+pub const STD_JSON_SRC: &str = r#"
+package std.json
+
+import java.lang.StringBuilder
+
+object Json:
+    sync fn escape(input: String) -> String:
+        if input == null:
+            return ""
+        val sb = StringBuilder()
+        val n = input.length()
+        for i in 0..n:
+            val ch = input.charAt(i) as i32
+            if ch == 34:
+                sb.append("\\\"")
+            elif ch == 92:
+                sb.append("\\\\")
+            elif ch == 10:
+                sb.append("\\n")
+            elif ch == 13:
+                sb.append("\\r")
+            elif ch == 9:
+                sb.append("\\t")
+            else:
+                sb.append(input.substring(i, i + 1))
+        return sb.toString()
+
+    sync fn kvStr(key: String, value: String) -> String:
+        val ek = Json.escape(key)
+        val ev = Json.escape(value)
+        return f"\"{ek}\":\"{ev}\""
+
+    sync fn kvInt(key: String, value: i64) -> String:
+        val ek = Json.escape(key)
+        return f"\"{ek}\":{value}"
+
+    sync fn kvBool(key: String, value: bool) -> String:
+        val ek = Json.escape(key)
+        val b = if value: "true" else: "false"
+        return f"\"{ek}\":{b}"
+"#;
+
+const JSON_TYPES: &[&str] = &["Json"];
+
+pub const STD_NET_SRC: &str = r#"
+package std.net
+
+import java.net.URL
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.lang.StringBuilder
+
+object Http:
+    sync fn get(urlStr: String, timeoutMs: i32 = 8000) -> String:
+        try:
+            val url = URL(urlStr)
+            val conn = url.openConnection()
+            conn.setConnectTimeout(timeoutMs)
+            conn.setReadTimeout(timeoutMs)
+            val stream = conn.getInputStream()
+            defer stream.close()
+            val reader = BufferedReader(InputStreamReader(stream))
+            defer reader.close()
+            val sb = StringBuilder()
+            mut line = reader.readLine()
+            while line != null:
+                sb.append(line)
+                sb.append("\n")
+                line = reader.readLine()
+            return sb.toString()
+        catch e:
+            return ""
+"#;
+
+const NET_TYPES: &[&str] = &["Http"];
+
+pub const STD_ANDROID_SRC: &str = r#"
+package std.android
+
+object AndroidUi:
+    inline sync fn dpToPx(dp: f32, density: f32) -> i32:
+        return (dp * density + 0.5f) as i32
+
+    inline sync fn clampAlpha(a: i32) -> i32:
+        if a < 0:
+            return 0
+        if a > 255:
+            return 255
+        return a
+
+    inline sync fn isDarkColor(argb: i32) -> bool:
+        val r = (argb >>> 16) & 255
+        val g = (argb >>> 8) & 255
+        val b = argb & 255
+        val luma = r * 299 + g * 587 + b * 114
+        return luma < 128000
+"#;
+
+const ANDROID_TYPES: &[&str] = &["AndroidUi"];
+
 fn parse_std_module(name: &str, src: &str) -> Result<Module, String> {
     let tokens = Lexer::new(src)
         .tokenize()
@@ -1579,8 +1746,9 @@ fn parse_std_module(name: &str, src: &str) -> Result<Module, String> {
     Ok(m)
 }
 
-/// Automatically injects built-in `std.*` modules (`std.col`, `std.reflect`, `std.bench`, `std.gfx`, `std.sys`)
-/// when imported by any module in `modules`. Tree-shaking in `dce.rs` strips unused classes/methods.
+/// Automatically injects built-in `std.*` modules (`std.col`, `std.reflect`, `std.bench`,
+/// `std.gfx`, `std.sys`, `std.io`, `std.json`, `std.net`, `std.android`) when imported.
+/// Tree-shaking in `dce.rs` strips unused classes/methods.
 pub fn inject_std_modules(modules: &mut Vec<Module>) -> Result<(), String> {
     let mut existing: HashSet<String> = modules
         .iter()
@@ -1592,6 +1760,10 @@ pub fn inject_std_modules(modules: &mut Vec<Module>) -> Result<(), String> {
     let mut need_bench = false;
     let mut need_gfx = false;
     let mut need_sys = false;
+    let mut need_io = false;
+    let mut need_json = false;
+    let mut need_net = false;
+    let mut need_android = false;
 
     for m in modules.iter() {
         for imp in &m.imports {
@@ -1632,6 +1804,34 @@ pub fn inject_std_modules(modules: &mut Vec<Module>) -> Result<(), String> {
             {
                 need_sys = true;
             }
+            if p == "std.io"
+                || p.starts_with("std.io.")
+                || (p == "std" && bind == "io")
+                || IO_TYPES.contains(&bind)
+            {
+                need_io = true;
+            }
+            if p == "std.json"
+                || p.starts_with("std.json.")
+                || (p == "std" && bind == "json")
+                || JSON_TYPES.contains(&bind)
+            {
+                need_json = true;
+            }
+            if p == "std.net"
+                || p.starts_with("std.net.")
+                || (p == "std" && bind == "net")
+                || NET_TYPES.contains(&bind)
+            {
+                need_net = true;
+            }
+            if p == "std.android"
+                || p.starts_with("std.android.")
+                || (p == "std" && bind == "android")
+                || ANDROID_TYPES.contains(&bind)
+            {
+                need_android = true;
+            }
         }
     }
 
@@ -1654,6 +1854,22 @@ pub fn inject_std_modules(modules: &mut Vec<Module>) -> Result<(), String> {
     if need_sys && !existing.contains("std.sys") {
         existing.insert("std.sys".to_string());
         modules.push(parse_std_module("std_sys", STD_SYS_SRC)?);
+    }
+    if need_io && !existing.contains("std.io") {
+        existing.insert("std.io".to_string());
+        modules.push(parse_std_module("std_io", STD_IO_SRC)?);
+    }
+    if need_json && !existing.contains("std.json") {
+        existing.insert("std.json".to_string());
+        modules.push(parse_std_module("std_json", STD_JSON_SRC)?);
+    }
+    if need_net && !existing.contains("std.net") {
+        existing.insert("std.net".to_string());
+        modules.push(parse_std_module("std_net", STD_NET_SRC)?);
+    }
+    if need_android && !existing.contains("std.android") {
+        existing.insert("std.android".to_string());
+        modules.push(parse_std_module("std_android", STD_ANDROID_SRC)?);
     }
 
     Ok(())

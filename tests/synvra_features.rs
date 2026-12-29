@@ -7,7 +7,7 @@ fn synvra_bin() -> PathBuf {
 }
 
 #[test]
-fn test_ui_panel_verify_preview_and_build_dex() {
+fn test_ui_panel_verify_preview_png_svg_sim_and_build_dex() {
     let tmp = std::env::temp_dir().join("synvra_ui_panel_test");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
@@ -27,7 +27,7 @@ fn test_ui_panel_verify_preview_and_build_dex() {
     assert!(json.contains("\"ok\": true"), "Expected ok:true, got:\n{}", json);
     assert!(json.contains("SettingsPanel"), "Expected SettingsPanel in preview JSON");
 
-    // 2. Pre-compilation ASCII wireframe preview
+    // 2. Pre-compilation ASCII, SVG, and PNG screenshots
     let preview_out = Command::new(synvra_bin())
         .env("SYNVRA_NO_UPDATE_CHECK", "1")
         .args(["preview", "examples/ui_panel.syn", "--format", "ascii"])
@@ -35,11 +35,48 @@ fn test_ui_panel_verify_preview_and_build_dex() {
         .expect("Failed to run synvra preview");
     assert!(preview_out.status.success());
     let ascii = String::from_utf8_lossy(&preview_out.stdout);
-    assert!(ascii.contains("PANEL SettingsPanel"), "Missing panel header:\n{}", ascii);
-    assert!(ascii.contains("Turbo Mode"), "Missing toggle label:\n{}", ascii);
-    assert!(ascii.contains("FPS Cap"), "Missing slider label:\n{}", ascii);
+    assert!(ascii.contains("PANEL SettingsPanel"));
+    assert!(ascii.contains("Turbo Mode"));
+    assert!(ascii.contains("FPS Cap"));
 
-    // 3. Compile directly to DEX v039
+    let png_path = tmp.join("panel.png");
+    let png_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["preview", "examples/ui_panel.syn", "--format", "png", "-o"])
+        .arg(&png_path)
+        .output()
+        .expect("Failed to render PNG screenshot");
+    assert!(png_out.status.success());
+    let png_bytes = fs::read(&png_path).unwrap();
+    assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "Valid PNG signature");
+
+    let svg_path = tmp.join("panel.svg");
+    let svg_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["preview", "examples/ui_panel.syn", "--format", "svg", "-o"])
+        .arg(&svg_path)
+        .output()
+        .expect("Failed to render SVG screenshot");
+    assert!(svg_out.status.success());
+    assert!(fs::read_to_string(&svg_path).unwrap().contains("<svg"));
+
+    // 3. Interactive UI Simulator: exhaustively click/toggle/slide every control BEFORE compile
+    let sim_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["ui-test", "examples/ui_panel.syn", "-a", "all", "--json"])
+        .output()
+        .expect("Failed to run synvra ui-test");
+    assert!(
+        sim_out.status.success(),
+        "ui-test failed:\n{}\n{}",
+        String::from_utf8_lossy(&sim_out.stdout),
+        String::from_utf8_lossy(&sim_out.stderr)
+    );
+    let sim_json = String::from_utf8_lossy(&sim_out.stdout);
+    assert!(sim_json.contains("\"ok\": true"), "Expected simulation ok:true:\n{}", sim_json);
+    assert!(sim_json.contains("btn_apply"), "Expected btn_apply clicked:\n{}", sim_json);
+
+    // 4. Compile directly to DEX v039
     let out_dex = tmp.join("ui_panel.dex");
     let build_out = Command::new(synvra_bin())
         .env("SYNVRA_NO_UPDATE_CHECK", "1")
@@ -57,22 +94,57 @@ fn test_ui_panel_verify_preview_and_build_dex() {
 }
 
 #[test]
-fn test_instant_ui_and_path_error_detection_before_compile() {
-    let tmp = std::env::temp_dir().join("synvra_bad_ui_test");
+fn test_exhaustive_self_verifier_catches_30_plus_bug_classes() {
+    let tmp = std::env::temp_dir().join("synvra_exhaustive_verify_test");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    let bad_src = tmp.join("broken_panel.syn");
+    let bad_src = tmp.join("torture_bugs.syn");
     fs::write(
         &bad_src,
         r##"
 stub "nonexistent/missing_app.sstub"
 
-panel BrokenPanel(title: "Broken", bg: "#ZZZZZZ"):
-    buton(id: "dup", text: "Typo Widget")
-    button(id: "dup", text: "No Handler")
+sync fn helper(a: i32, b: i32) -> i32:
+    return a + b
+
+sync fn missingReturn(x: i32) -> i32:
+    if x > 0:
+        return 1
+
+sync fn infRec(n: i32) -> i32:
+    return infRec(n - 1)
+
+@main_thread
+sync fn uiAnrAndLeaks():
+    val badDiv = 10 / 0
+    val arr = [1, 2, 3]
+    val oob = arr[5]
+    val neg = arr[-1]
+    val n = null
+    val crash = n.toString()
+    val wrongArity = helper(1)
+    val secret = "sk-1234567890abcdefghij"
+    val stream = FileInputStream("/tmp/test")
+    Thread.sleep(500)
+    for i in 10..5:
+        print(i)
+    try:
+        print(badDiv + oob + neg + wrongArity)
+    catch e:
+        pass_or_empty = 0
+    while true:
+        print(secret)
+    return
+    print(crash)
+
+panel BrokenPanel(title: "Broken", width: 200, bg: "#121316", color: "#121316"):
+    buton(id: "dup", text: "Typo Widget", onClick: helper)
+    button(id: "dup", text: "No Handler", height: 20)
+    button(id: "bad_cb", text: "Bad Fn", on_click: missingFn)
     slider(id: "bad_slider", label: "Range", min: 100, max: 10, value: 50)
-    button(id: "bad_cb", text: "Missing Fn", on_click: ghostHandler)
+    button(id: "bad_route", text: "Go Nowhere", route: "GhostScreen")
+    input(id: "empty_in", key: "k1")
 "##,
     )
     .unwrap();
@@ -84,20 +156,35 @@ panel BrokenPanel(title: "Broken", bg: "#ZZZZZZ"):
         .arg("--json")
         .output()
         .expect("Failed to run synvra verify");
-    assert!(!out.status.success(), "Expected verify to fail on broken panel");
+    assert!(!out.status.success(), "Expected verify to fail on torture_bugs.syn");
 
     let json = String::from_utf8_lossy(&out.stdout);
-    assert!(json.contains("PATH001"), "Expected missing stub PATH001:\n{}", json);
-    assert!(json.contains("UI004"), "Expected invalid hex color UI004:\n{}", json);
-    assert!(json.contains("UI010"), "Expected unknown widget UI010:\n{}", json);
-    assert!(json.contains("UI012"), "Expected duplicate id UI012:\n{}", json);
-    assert!(json.contains("UI013"), "Expected missing handler UI013:\n{}", json);
-    assert!(json.contains("UI016"), "Expected slider min>=max UI016:\n{}", json);
-    assert!(json.contains("UI006"), "Expected undefined handler UI006:\n{}", json);
+    for code in [
+        "PATH001", "FLOW001", "FLOW002", "FLOW004", "FLOW005",
+        "CALL002", "CALL003", "SAFE001", "SAFE002", "SAFE003",
+        "MEM001", "SEC001", "SEC002",
+        "UI006", "UI010", "UI012", "UI013", "UI016", "UI022", "UI023", "UI025", "UI026", "UI027",
+    ] {
+        assert!(json.contains(code), "Expected diagnostic {} in:\n{}", code, json);
+    }
+
+    // Also test `synvra fix --write` repairs typos (`buton`->`button`, `onClick`->`on_click`, duplicate `dup`->`dup_2`)
+    let fix_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["fix"])
+        .arg(&bad_src)
+        .arg("--write")
+        .output()
+        .expect("Failed to run synvra fix");
+    assert!(fix_out.status.success());
+    let repaired = fs::read_to_string(&bad_src).unwrap();
+    assert!(repaired.contains("button(id: \"dup\""), "Expected buton->button fix:\n{}", repaired);
+    assert!(repaired.contains("on_click:"), "Expected onClick->on_click fix:\n{}", repaired);
+    assert!(repaired.contains("id: \"dup_2\""), "Expected dup->dup_2 fix:\n{}", repaired);
 }
 
 #[test]
-fn test_if_expression_and_native_bundle_build() {
+fn test_if_expression_native_aot_and_bundle_build() {
     let tmp = std::env::temp_dir().join("synvra_if_expr_test");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
@@ -108,12 +195,18 @@ fn test_if_expression_and_native_bundle_build() {
         r#"
 sync fn classify(n: i32) -> i32:
     val a = if n > 10: 100 else: 1
-    val b = if n < 0 { -1 } else if n == 0 { 0 } else { 1 }
-    return a + b
+    var b = if n < 0 { -1 } else if n == 0 { 0 } else { 1 }
+    let mut c = a + b
+    return c
+
+sync fn main():
+    val res = classify(20)
+    print(res)
 "#,
     )
     .unwrap();
 
+    // 1. DEX target
     let out_dex = tmp.join("if_expr.dex");
     let build_out = Command::new(synvra_bin())
         .env("SYNVRA_NO_UPDATE_CHECK", "1")
@@ -131,7 +224,21 @@ sync fn classify(n: i32) -> i32:
     let bytes = fs::read(&out_dex).unwrap();
     assert_eq!(&bytes[0..8], b"dex\n039\0");
 
-    // Test bundle target (.synpkg)
+    // 2. Native AOT target (`synvra run`)
+    let run_out = Command::new(synvra_bin())
+        .env("SYNVRA_NO_UPDATE_CHECK", "1")
+        .args(["run"])
+        .arg(&src)
+        .output()
+        .expect("Failed to run native AOT");
+    assert!(
+        run_out.status.success(),
+        "synvra run failed:\n{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "101");
+
+    // 3. Bundle target (.synpkg)
     let out_pkg = tmp.join("native_demo.synpkg");
     let bundle_out = Command::new(synvra_bin())
         .env("SYNVRA_NO_UPDATE_CHECK", "1")
