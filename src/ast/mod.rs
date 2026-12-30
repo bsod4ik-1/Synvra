@@ -594,3 +594,32 @@ pub struct Module {
     pub is_library: bool,
     pub source_dir: Option<std::path::PathBuf>,
 }
+
+/// Integer semantics shared by constant folding and the UI executor.
+/// Only the left operand controls the width of shifts.
+pub fn integer_binary(op: &BinaryOp, a: i64, b: i64, wide: bool) -> Option<Literal> {
+    use BinaryOp::*;
+    let shift = b as u32 & if wide { 63 } else { 31 };
+    let n = match op {
+        Eq => return Some(Literal::Bool(a == b)),
+        Ne => return Some(Literal::Bool(a != b)),
+        Lt => return Some(Literal::Bool(a < b)),
+        Le => return Some(Literal::Bool(a <= b)),
+        Gt => return Some(Literal::Bool(a > b)),
+        Ge => return Some(Literal::Bool(a >= b)),
+        Add => a.wrapping_add(b),
+        Sub => a.wrapping_sub(b),
+        Mul => a.wrapping_mul(b),
+        Div | Mod if b == 0 => return None,
+        Div => a.wrapping_div(b),
+        Mod => a.wrapping_rem(b),
+        And => a & b,
+        Or => a | b,
+        Xor => a ^ b,
+        Shl => a.wrapping_shl(shift),
+        Shr => a.wrapping_shr(shift),
+        Ushr if wide => ((a as u64) >> shift) as i64,
+        Ushr => ((a as u32) >> shift) as i64,
+    };
+    Some(Literal::Int(if wide { n } else { n as i32 as i64 }))
+}

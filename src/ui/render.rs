@@ -270,8 +270,11 @@ pub fn render_png_screenshot(trees: &[PreviewTree], error_ids: &HashSet<String>)
         .max()
         .unwrap_or(640);
 
-    let canvas_w = total_w.clamp(1, 16384);
-    let canvas_h = total_h.clamp(1, 16384);
+    let (canvas_w, canvas_h) = (total_w, total_h);
+    if total_w.saturating_mul(total_h) > 64 * 1024 * 1024 {
+        eprintln!("PNG exceeds 64 megapixels");
+        return Vec::new();
+    }
     let first_bg = parse_color_rgba(&trees[0].bg, (18, 19, 22, 255));
     let mut canvas = Canvas::new(canvas_w, canvas_h, first_bg);
 
@@ -330,6 +333,7 @@ fn draw_node_png(
     match node.widget.as_str() {
         "section" | "card" => {
             let fill = prop(node, "bg")
+                .or_else(|| prop(node, "background"))
                 .map(|c| parse_color_rgba(c, (31, 33, 40, 255)))
                 .unwrap_or((31, 33, 40, 255));
             canvas.fill_rounded_rect(x, y, w, h, 14, apply_opacity(fill, eff_op));
@@ -346,12 +350,16 @@ fn draw_node_png(
         }
         "header" => {
             let fg = prop(node, "color")
+                .or_else(|| prop(node, "fg"))
+                .or_else(|| prop(node, "text_color"))
                 .map(|c| parse_color_rgba(c, (255, 255, 255, 255)))
                 .unwrap_or((255, 255, 255, 255));
             canvas.draw_text(x + 4, y + (h - 14) / 2, label, 2, (w - 8).max(8), apply_opacity(fg, eff_op));
         }
         "text" | "label" | "subtitle" => {
             let fg = prop(node, "color")
+                .or_else(|| prop(node, "fg"))
+                .or_else(|| prop(node, "text_color"))
                 .map(|c| parse_color_rgba(c, (215, 218, 226, 255)))
                 .unwrap_or((215, 218, 226, 255));
             canvas.draw_text(x + 4, y + (h - 14) / 2, label, 2, (w - 8).max(8), apply_opacity(fg, eff_op));
@@ -359,6 +367,7 @@ fn draw_node_png(
         "button" | "icon_button" | "fab" => {
             let style = prop(node, "style").unwrap_or("primary");
             let fill = prop(node, "bg")
+                .or_else(|| prop(node, "background"))
                 .map(|c| parse_color_rgba(c, (103, 80, 164, 255)))
                 .unwrap_or_else(|| match style {
                     "danger" | "error" => (210, 56, 50, 255),
@@ -366,6 +375,8 @@ fn draw_node_png(
                     _ => (103, 80, 164, 255),
                 });
             let fg = prop(node, "color")
+                .or_else(|| prop(node, "fg"))
+                .or_else(|| prop(node, "text_color"))
                 .map(|c| parse_color_rgba(c, (255, 255, 255, 255)))
                 .unwrap_or((255, 255, 255, 255));
             canvas.fill_rounded_rect(x, y, w, h, h / 2, apply_opacity(fill, eff_op));

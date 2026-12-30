@@ -14,14 +14,14 @@ mod ui;
 mod updater;
 mod verifier;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
-use ast::{ContractPolicy, Expr, FunctionDef, Literal, Module, Stmt, StringPart};
+use ast::{ContractPolicy, FunctionDef, Module, Stmt};
 use checker::{BorrowChecker, SharedModuleSymbols};
 use codegen::Codegen;
 use lexer::Lexer;
@@ -218,12 +218,18 @@ enum Commands {
         /// Contract evaluation policy: enforce (default), observe, guard, quick, ignore
         #[arg(long, default_value = "enforce")]
         contracts: String,
-        /// Fail if any test is compile-only instead of genuinely executed
+        /// Fail on empty selection or any test that could not execute
         #[arg(long, default_value_t = false)]
         require_execution: bool,
-        /// Require both DEX compilation and Native AOT execution parity
+        /// Allow JVM-only compile-only tests to exit with status 0 instead of failing
+        #[arg(long, default_value_t = false)]
+        allow_compile_only: bool,
+        /// Execute DEX via dalvikvm/ART and compare stdout and pass/fail with Native AOT (+ UI simulator)
         #[arg(long, default_value_t = false)]
         differential: bool,
+        /// Compare Native AOT execution against the built-in UI/AST Simulator (works without dalvikvm)
+        #[arg(long, default_value_t = false)]
+        differential_ui: bool,
     },
     /// Run unified static verification (Lexer, Parser, BorrowChecker, Types, UI) on .syn source file(s)
     Check {
@@ -398,36 +404,53 @@ fn lower_high_level_decls(module: &mut Module) {
     }
 }
 
-fn check_source_file(
-    path: &Path,
-    allow_unused_imports: bool,
-) -> Result<Module, Box<dyn std::error::Error>> {
-    let mut module = parse_source_file(path)?;
-    lower_high_level_decls(&mut module);
-    let mut checker = BorrowChecker::with_unused_imports_allowed(allow_unused_imports);
-    if let Err(errors) = checker.check_module(&module) {
-        for err in &errors {
-            eprintln!("Error ({}): {}", path.display(), err);
+fn resolve_manifest_deps(
+    inputs: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), Box<dyn std::error::Error>> {
+    let manifest_path = if Path::new(pkg::MANIFEST_FILENAME).exists() {
+        Some(PathBuf::from(pkg::MANIFEST_FILENAME))
+    } else if let Some(parent) = inputs.first().and_then(|p| p.parent()) {
+        let p = parent.join(pkg::MANIFEST_FILENAME);
+        if p.exists() { Some(p) } else { None }
+    } else {
+        None
+    };
+
+    let mut dep_paths = Vec::new();
+    if let Some(ref mp) = manifest_path {
+        let manifest = pkg::SynvraManifest::from_file(mp)
+            .map_err(|e| format!("Invalid {}: {}", mp.display(), e))?;
+        let cache = pkg::GlobalCache::new();
+        let dep_sources = cache.resolve_dependencies(mp, &manifest)?;
+        for (_qual_name, dep_path) in dep_sources {
+            if !inputs.contains(&dep_path) && !dep_paths.contains(&dep_path) {
+                dep_paths.push(dep_path);
+            }
         }
-        return Err(format!("BorrowChecker failed with {} errors", errors.len()).into());
     }
-    Ok(module)
+    Ok((dep_paths, manifest_path))
 }
 
-fn check_source_files(
-    paths: &[PathBuf],
+fn check_source_files_with_deps(
+    user_paths: &[PathBuf],
+    dep_paths: &[PathBuf],
     allow_unused_imports: bool,
-) -> Result<Vec<Module>, Box<dyn std::error::Error>> {
+) -> Result<(Vec<PathBuf>, Vec<Module>), Box<dyn std::error::Error>> {
+    let mut all_paths = Vec::with_capacity(user_paths.len() + dep_paths.len());
+    all_paths.extend(user_paths.iter().cloned());
+    all_paths.extend(dep_paths.iter().cloned());
+    let user_count = user_paths.len();
+
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .min(8)
-        .min(paths.len().max(1));
+        .min(all_paths.len().max(1));
 
-    let modules: Vec<Module> = if paths.len() > 1 && worker_count > 1 {
-        let chunk_size = paths.len().div_ceil(worker_count);
+    let mut modules: Vec<Module> = if all_paths.len() > 1 && worker_count > 1 {
+        let chunk_size = all_paths.len().div_ceil(worker_count);
         let parsed: Vec<Result<Module, String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = paths
+            let handles: Vec<_> = all_paths
                 .chunks(chunk_size)
                 .map(|chunk| {
                     s.spawn(move || {
@@ -446,7 +469,7 @@ fn check_source_files(
                     })
                 })
                 .collect();
-            let mut all = Vec::with_capacity(paths.len());
+            let mut all = Vec::with_capacity(all_paths.len());
             for h in handles {
                 match h.join() {
                     Ok(chunk_res) => all.extend(chunk_res),
@@ -461,8 +484,8 @@ fn check_source_files(
         }
         out
     } else {
-        let mut out = Vec::with_capacity(paths.len());
-        for path in paths {
+        let mut out = Vec::with_capacity(all_paths.len());
+        for path in &all_paths {
             let mut m = parse_source_file(path)?;
             lower_high_level_decls(&mut m);
             out.push(m);
@@ -470,18 +493,230 @@ fn check_source_files(
         out
     };
 
-    // TRUE O(N) cross-module BorrowChecker via SharedModuleSymbols (zero O(N^2) blowup at 800+ files!)
+    for m in modules.iter_mut().skip(user_count) {
+        m.is_library = true;
+    }
+
+    // TRUE O(N) cross-module BorrowChecker via SharedModuleSymbols (includes local `synvra.kdl` deps!)
     let shared_symbols = SharedModuleSymbols::from_modules(&modules);
-    for (path, m) in paths.iter().zip(modules.iter()) {
-        let mut checker = BorrowChecker::with_shared_symbols(&shared_symbols, allow_unused_imports);
+    for (idx, (path, m)) in all_paths.iter().zip(modules.iter()).enumerate() {
+        let allow_unused = allow_unused_imports || idx >= user_count;
+        let mut checker = BorrowChecker::with_shared_symbols(&shared_symbols, allow_unused);
         if let Err(errors) = checker.check_module(m) {
+            let src_lines: Vec<String> = fs::read_to_string(path)
+                .map(|s| s.lines().map(|l| l.to_string()).collect())
+                .unwrap_or_default();
             for err in &errors {
-                eprintln!("Error ({}): {}", path.display(), err);
+                let line = verifier::locate_checker_error_line(&src_lines, err);
+                eprintln!("Error ({}:{}): {}", path.display(), line, err);
             }
             return Err(format!("BorrowChecker failed with {} errors", errors.len()).into());
         }
     }
-    Ok(modules)
+    Ok((all_paths, modules))
+}
+
+fn run_static_safety_gate(
+    all_paths: &[PathBuf],
+    modules: &[Module],
+    is_native: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut safety_errs = verifier::check_parsed_modules_safety(all_paths, modules);
+    if is_native {
+        safety_errs.retain(|d| !d.code.starts_with("DEX"));
+    }
+    if !safety_errs.is_empty() {
+        for d in &safety_errs {
+            eprintln!("Error [{}] ({}:{}): {}", d.code, d.file, d.line, d.message);
+        }
+        return Err(format!(
+            "Aborted: {} static safety error(s) detected",
+            safety_errs.len()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn rewrite_ident_calls_in_expr(expr: &mut ast::Expr, from: &str, to: &str) {
+    use ast::Expr;
+    match expr {
+        Expr::Call { callee, args } => {
+            match callee.as_mut() {
+                Expr::Ident(n) if n == from => *n = to.to_string(),
+                Expr::MemberAccess { object, member } if member == from => {
+                    rewrite_ident_calls_in_expr(object, from, to);
+                    *member = to.to_string();
+                }
+                other => rewrite_ident_calls_in_expr(other, from, to),
+            }
+            for a in args {
+                rewrite_ident_calls_in_expr(a, from, to);
+            }
+        }
+        Expr::SafeCall { object, args, .. } => {
+            rewrite_ident_calls_in_expr(object, from, to);
+            for a in args {
+                rewrite_ident_calls_in_expr(a, from, to);
+            }
+        }
+        Expr::Unary { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::SafeCast { expr: e, .. }
+        | Expr::IsType { expr: e, .. }
+        | Expr::MemberAccess { object: e, .. }
+        | Expr::SafeMemberAccess { object: e, .. }
+        | Expr::NewArray { size: e, .. }
+        | Expr::Deref(e)
+        | Expr::Borrow { expr: e, .. }
+        | Expr::Old(e)
+        | Expr::Await(e)
+        | Expr::TryPropagate(e)
+        | Expr::Comptime(e) => rewrite_ident_calls_in_expr(e, from, to),
+        Expr::Binary { left, right, .. }
+        | Expr::Logical { left, right, .. }
+        | Expr::NullCoalesce { left, right }
+        | Expr::ArrayAccess { array: left, index: right }
+        | Expr::CatchError { expr: left, fallback: right, .. } => {
+            rewrite_ident_calls_in_expr(left, from, to);
+            rewrite_ident_calls_in_expr(right, from, to);
+        }
+        Expr::Ternary { cond, then_expr, else_expr } => {
+            rewrite_ident_calls_in_expr(cond, from, to);
+            rewrite_ident_calls_in_expr(then_expr, from, to);
+            rewrite_ident_calls_in_expr(else_expr, from, to);
+        }
+        Expr::ArrayLit(items) => {
+            for e in items {
+                rewrite_ident_calls_in_expr(e, from, to);
+            }
+        }
+        Expr::StringInterp(parts) => {
+            for p in parts {
+                if let ast::StringPart::Expr(e) = p {
+                    rewrite_ident_calls_in_expr(e, from, to);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_ident_calls_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { value, .. }
+            | Stmt::Destructure { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Throw(value)
+            | Stmt::ContractAssert { cond: value, .. } => {
+                rewrite_ident_calls_in_expr(value, from, to);
+            }
+            Stmt::MemberAssign { object, value, .. } => {
+                rewrite_ident_calls_in_expr(object, from, to);
+                rewrite_ident_calls_in_expr(value, from, to);
+            }
+            Stmt::ArrayAssign { array, index, value } => {
+                rewrite_ident_calls_in_expr(array, from, to);
+                rewrite_ident_calls_in_expr(index, from, to);
+                rewrite_ident_calls_in_expr(value, from, to);
+            }
+            Stmt::Return(Some(e)) => rewrite_ident_calls_in_expr(e, from, to),
+            Stmt::If { cond, then_branch, else_branch } => {
+                rewrite_ident_calls_in_expr(cond, from, to);
+                rewrite_ident_calls_in_stmts(then_branch, from, to);
+                if let Some(eb) = else_branch {
+                    rewrite_ident_calls_in_stmts(eb, from, to);
+                }
+            }
+            Stmt::IfChain { parts, then_branch, else_branch } => {
+                for p in parts {
+                    match p {
+                        ast::IfCondPart::Expr(e) | ast::IfCondPart::Let { value: e, .. } => {
+                            rewrite_ident_calls_in_expr(e, from, to);
+                        }
+                    }
+                }
+                rewrite_ident_calls_in_stmts(then_branch, from, to);
+                if let Some(eb) = else_branch {
+                    rewrite_ident_calls_in_stmts(eb, from, to);
+                }
+            }
+            Stmt::While { cond, body } => {
+                rewrite_ident_calls_in_expr(cond, from, to);
+                rewrite_ident_calls_in_stmts(body, from, to);
+            }
+            Stmt::For { start, end, body, .. } => {
+                rewrite_ident_calls_in_expr(start, from, to);
+                rewrite_ident_calls_in_expr(end, from, to);
+                rewrite_ident_calls_in_stmts(body, from, to);
+            }
+            Stmt::ForEach { iterable, body, .. } => {
+                rewrite_ident_calls_in_expr(iterable, from, to);
+                rewrite_ident_calls_in_stmts(body, from, to);
+            }
+            Stmt::Guard { cond, else_branch } => {
+                rewrite_ident_calls_in_expr(cond, from, to);
+                rewrite_ident_calls_in_stmts(else_branch, from, to);
+            }
+            Stmt::GuardLet { value, else_branch, .. } => {
+                rewrite_ident_calls_in_expr(value, from, to);
+                rewrite_ident_calls_in_stmts(else_branch, from, to);
+            }
+            Stmt::Lock { obj, body } => {
+                rewrite_ident_calls_in_expr(obj, from, to);
+                rewrite_ident_calls_in_stmts(body, from, to);
+            }
+            Stmt::With { target, body } => {
+                rewrite_ident_calls_in_expr(target, from, to);
+                rewrite_ident_calls_in_stmts(body, from, to);
+            }
+            Stmt::Arena { body, .. } | Stmt::Block(body) | Stmt::ComptimeFor { body, .. } => {
+                rewrite_ident_calls_in_stmts(body, from, to);
+            }
+            Stmt::TryCatch { try_body, catch_body, .. } => {
+                rewrite_ident_calls_in_stmts(try_body, from, to);
+                rewrite_ident_calls_in_stmts(catch_body, from, to);
+            }
+            Stmt::Defer(inner) | Stmt::ErrDefer(inner) => {
+                rewrite_ident_calls_in_stmts(std::slice::from_mut(inner.as_mut()), from, to);
+            }
+            Stmt::ExhaustiveWhen { subject, desugared, .. } => {
+                rewrite_ident_calls_in_expr(subject, from, to);
+                rewrite_ident_calls_in_stmts(std::slice::from_mut(desugared.as_mut()), from, to);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_main_calls_in_module(m: &mut Module, to: &str) {
+    for g in &mut m.globals {
+        rewrite_ident_calls_in_expr(&mut g.value, "main", to);
+    }
+    rewrite_ident_calls_in_stmts(&mut m.init_stmts, "main", to);
+    for f in &mut m.functions {
+        rewrite_ident_calls_in_stmts(&mut f.body, "main", to);
+    }
+    for t in &mut m.types {
+        for meth in &mut t.methods {
+            rewrite_ident_calls_in_stmts(&mut meth.body, "main", to);
+        }
+    }
+}
+
+fn run_dex_with_dalvikvm(dex_path: &Path, entry_class: &str) -> Result<std::process::Output, String> {
+    for bin in ["dalvikvm", "dalvikvm64", "/apex/com.android.art/bin/dalvikvm64"] {
+        if let Ok(out) = std::process::Command::new(bin)
+            .arg("-cp")
+            .arg(dex_path)
+            .arg(entry_class)
+            .output()
+        {
+            return Ok(out);
+        }
+    }
+    Err("dalvikvm / dalvikvm64 not found in PATH or /apex/com.android.art/bin".to_string())
 }
 
 fn write_bundle_package(
@@ -589,7 +824,14 @@ impl<'a> BuildCacheKey<'a> {
 
     fn meta_fingerprint(&self) -> String {
         let mut buf = String::new();
-        buf.push_str("v=");
+        buf.push_str("cache2|v=");
+        if let Some(dir) = self.inputs.first().and_then(|p| p.parent()) {
+            buf.push(if dir.join(pkg::MANIFEST_FILENAME).exists() {
+                '1'
+            } else {
+                '0'
+            });
+        }
         buf.push_str(updater::CURRENT_VERSION);
         buf.push_str("|t=");
         buf.push_str(&self.target.to_ascii_lowercase());
@@ -792,7 +1034,7 @@ fn make_test_fn(name: String, body: Vec<Stmt>) -> FunctionDef {
         params: vec![],
         return_type: ast::Type::Void,
         is_async: false,
-        is_static: false,
+        is_static: true,
         is_inline: false,
         takes_self: false,
         consumes_self: false,
@@ -803,80 +1045,6 @@ fn make_test_fn(name: String, body: Vec<Stmt>) -> FunctionDef {
         deleted_reason: None,
         deprecated_reason: None,
     }
-}
-
-fn build_native_test_runner_modules(
-    all_modules: &[Module],
-    tests: &[(String, Vec<Stmt>)],
-) -> Vec<Module> {
-    let mut cloned: Vec<Module> = all_modules.to_vec();
-    for m in &mut cloned {
-        for f in &mut m.functions {
-            if f.name == "main" {
-                f.name = "__synvra_orig_user_main".to_string();
-            }
-        }
-    }
-
-    let mut runner_fns = Vec::with_capacity(tests.len() + 1);
-    let mut main_body = Vec::with_capacity(tests.len());
-
-    for (idx, (_tname, tbody)) in tests.iter().enumerate() {
-        let fn_name = format!("__synvra_test_{}", idx);
-        runner_fns.push(make_test_fn(fn_name.clone(), tbody.clone()));
-
-        let pass_marker = format!("__SYNVRA_TEST_PASS__:{}", idx);
-        let fail_prefix = format!("__SYNVRA_TEST_FAIL__:{}:", idx);
-
-        // Reset globals/init BEFORE every single test for 100% test isolation (Fixes #21!)
-        main_body.push(Stmt::TryCatch {
-            try_body: vec![
-                Stmt::Expr(Expr::Call {
-                    callee: Box::new(Expr::Ident("__synvra_reset_globals".to_string())),
-                    args: vec![],
-                }),
-                Stmt::Expr(Expr::Call {
-                    callee: Box::new(Expr::Ident(fn_name)),
-                    args: vec![],
-                }),
-                Stmt::Expr(Expr::Call {
-                    callee: Box::new(Expr::Ident("print".to_string())),
-                    args: vec![Expr::Literal(Literal::String(pass_marker))],
-                }),
-            ],
-            catch_var: Some("_syn_err".to_string()),
-            catch_type: None,
-            catch_body: vec![Stmt::Expr(Expr::Call {
-                callee: Box::new(Expr::Ident("print".to_string())),
-                args: vec![Expr::StringInterp(vec![
-                    StringPart::Literal(fail_prefix),
-                    StringPart::Expr(Expr::Ident("_syn_err".to_string())),
-                ])],
-            })],
-        });
-    }
-
-    runner_fns.push(make_test_fn("main".to_string(), main_body));
-
-    cloned.push(Module {
-        name: "SynvraTestRunner".to_string(),
-        package: None,
-        module_class: None,
-        imports: vec![],
-        stub_hints: vec![],
-        globals: vec![],
-        init_stmts: vec![],
-        types: vec![],
-        functions: runner_fns,
-        hooks: vec![],
-        ui_decls: vec![],
-        native_libs: vec![],
-        tests: vec![],
-        is_library: false,
-        source_dir: all_modules.first().and_then(|m| m.source_dir.clone()),
-    });
-
-    cloned
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -928,27 +1096,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let contract_policy = parse_contract_policy(&contracts)?;
-            let mut modules = check_source_files(&inputs, allow_unused_imports)?;
+            let (dep_paths, manifest_path) = resolve_manifest_deps(&inputs)?;
+            let (all_paths, modules) =
+                check_source_files_with_deps(&inputs, &dep_paths, allow_unused_imports)?;
 
-            // Build/Verify static safety parity (zero-reparse O(N) check: catches SAFE001/SAFE002/FLOW005/DEX001/DEX002!)
-            let safety_errs = verifier::check_parsed_modules_safety(&inputs, &modules);
-            if !safety_errs.is_empty() {
-                for d in &safety_errs {
-                    eprintln!("Error [{}] ({}:{}): {}", d.code, d.file, d.line, d.message);
-                }
-                return Err(format!(
-                    "Build aborted: {} static safety error(s) detected",
-                    safety_errs.len()
-                )
-                .into());
-            }
+            // Build/Verify static safety parity (zero-reparse O(N) check with lazy exact line numbers!)
+            run_static_safety_gate(&all_paths, &modules, build_target == BuildTarget::Native)?;
 
             // Run instant UI verification before codegen so UI bugs never silently slip into DEX/Native
             let known_fns = ui::collect_known_functions(&modules);
+            let known_fn_sigs = ui::collect_known_function_sigs(&modules);
             let known_ui_targets = ui::collect_known_ui_targets(&modules);
             let mut ui_errors = 0usize;
             for (path, m) in inputs.iter().zip(modules.iter()) {
-                for ud in ui::verify_module_ui_with_targets(m, &known_fns, &known_ui_targets) {
+                for ud in ui::verify_module_ui_with_sigs(m, &known_fns, &known_fn_sigs, &known_ui_targets) {
                     if ud.severity == ui::UiSeverity::Error {
                         eprintln!(
                             "UI Error [{}] ({}:{}:{}): {}",
@@ -979,7 +1140,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     true,
                 )?;
                 if incremental {
-                    let (tracked, missing) = collect_all_tracked_deps(&modules, &stubs, &[], None);
+                    let (tracked, missing) =
+                        collect_all_tracked_deps(&modules, &stubs, &dep_paths, manifest_path.as_deref());
                     cache_key.write_entry(&tracked, &missing);
                 }
                 println!(
@@ -1004,35 +1166,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     if resolved.exists() && !all_stubs.contains(&resolved) {
                         all_stubs.push(resolved);
-                    }
-                }
-            }
-
-            // Automatically resolve dependencies from synvra.kdl (report invalid manifests instead of ignoring!)
-            let manifest_path = if Path::new(pkg::MANIFEST_FILENAME).exists() {
-                Some(PathBuf::from(pkg::MANIFEST_FILENAME))
-            } else if let Some(parent) = inputs.first().and_then(|p| p.parent()) {
-                let p = parent.join(pkg::MANIFEST_FILENAME);
-                if p.exists() {
-                    Some(p)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let mut dep_paths = Vec::new();
-            if let Some(ref mp) = manifest_path {
-                let manifest = pkg::SynvraManifest::from_file(mp)
-                    .map_err(|e| format!("Invalid {}: {}", mp.display(), e))?;
-                let cache = pkg::GlobalCache::new();
-                if let Ok(dep_sources) = cache.resolve_dependencies(mp, &manifest) {
-                    for (_qual_name, dep_path) in dep_sources {
-                        dep_paths.push(dep_path.clone());
-                        let mut dep_mod = check_source_file(&dep_path, true)?;
-                        dep_mod.is_library = true;
-                        modules.push(dep_mod);
                     }
                 }
             }
@@ -1101,6 +1234,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 all_targets,
                 profile,
             };
+            let mut expanded = expanded;
+            for path in [
+                PathBuf::from(pkg::MANIFEST_FILENAME),
+                expanded[0]
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(pkg::MANIFEST_FILENAME),
+            ] {
+                if path.exists() {
+                    for (_, dep) in
+                        pkg::GlobalCache::new().resolve_dependencies(&path, &pkg::SynvraManifest::from_file(&path)?)?
+                    {
+                        if !expanded.contains(&dep) {
+                            expanded.push(dep);
+                        }
+                    }
+                    break;
+                }
+            }
             let mut report = verifier::verify_files(&expanded, &stubs, &opts);
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Err(e) = report.write_live_artifacts(&workspace_root, no_preview) {
@@ -1189,6 +1341,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "png" => {
                     let png = ui::render::render_png_screenshot(&trees, &err_ids);
+                    if png.is_empty() {
+                        return Err("PNG exceeds 64 megapixels".into());
+                    }
                     let out_path = output.unwrap_or_else(|| PathBuf::from("preview.png"));
                     fs::write(&out_path, &png)?;
                     println!(
@@ -1225,8 +1380,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found for UI simulation".into());
             }
+            let (dep_paths, _) = resolve_manifest_deps(&expanded)?;
             let mut modules = Vec::new();
-            for p in &expanded {
+            for p in expanded.iter().chain(dep_paths.iter()) {
                 modules.push(parse_source_file(p)?);
             }
 
@@ -1365,7 +1521,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("No .syn / .synvra files found to run".into());
             }
             let contract_policy = parse_contract_policy(&contracts)?;
-            let modules = check_source_files(&expanded, true)?;
+            // Unified project loading: resolves `synvra.kdl` deps AND runs full static safety gate (Fixes #8 & #10!)
+            let (dep_paths, _) = resolve_manifest_deps(&expanded)?;
+            let (all_paths, modules) = check_source_files_with_deps(&expanded, &dep_paths, true)?;
+            run_static_safety_gate(&all_paths, &modules, true)?;
             let tmp_bin = std::env::temp_dir().join(format!(
                 "synvra_run_{}_{}",
                 std::process::id(),
@@ -1404,7 +1563,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             filter,
             contracts,
             require_execution,
+            allow_compile_only,
             differential,
+            differential_ui,
         } => {
             let contract_policy = parse_contract_policy(&contracts)?;
             let start = std::time::Instant::now();
@@ -1423,9 +1584,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let all_modules = check_source_files(&expanded, true)?;
+            // Unified project loading: resolves `synvra.kdl` deps AND runs static safety checks (Fixes #9!)
+            let (dep_paths, _) = resolve_manifest_deps(&expanded)?;
+            let (all_paths, all_modules) = check_source_files_with_deps(&expanded, &dep_paths, true)?;
+            run_static_safety_gate(&all_paths, &all_modules, false)?;
+
             let mut selected_tests: Vec<(usize, String, Vec<Stmt>)> = Vec::new();
             for (mod_idx, module) in all_modules.iter().enumerate() {
+                if module.is_library {
+                    continue;
+                }
                 for test in &module.tests {
                     if let Some(ref f) = filter {
                         if !test.name.contains(f) {
@@ -1437,154 +1605,140 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if selected_tests.is_empty() {
+                if differential || differential_ui || require_execution {
+                    return Err("No tests selected for execution".into());
+                }
                 println!("No test blocks found in specified input(s).");
                 return Ok(());
             }
 
-            // Step 1: Verify DEX compilation ONCE by attaching each test to its owning module
-            let mut dex_modules = all_modules.clone();
-            for (idx, (mod_idx, _, body)) in selected_tests.iter().enumerate() {
-                dex_modules[*mod_idx]
-                    .functions
-                    .push(make_test_fn(format!("__synvra_dex_test_{}", idx), body.clone()));
-            }
-            let sdk = SdkIndex::load_with_stubs(&all_stubs);
-            let cg = Codegen::with_sdk_and_contracts("TestRunner", sdk, contract_policy);
-            let builder = cg.compile_modules(&dex_modules)?;
-            let _dex = builder.build()?;
-
-            // Step 2: Execute every test via isolated Native AOT shared runner (Fixes #19, #20, #21!)
-            let test_pairs: Vec<(String, Vec<Stmt>)> = selected_tests
-                .iter()
-                .map(|(_, n, b)| (n.clone(), b.clone()))
-                .collect();
-            let native_modules = build_native_test_runner_modules(&all_modules, &test_pairs);
-            let tmp_bin = std::env::temp_dir().join(format!(
-                "synvra_test_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos())
-                    .unwrap_or(0)
-            ));
-
             let mut passed_tests = 0usize;
             let mut failed_tests = 0usize;
             let mut compile_only_tests = 0usize;
-            let mut results: BTreeMap<usize, Result<(), String>> = BTreeMap::new();
-
-            match native_aot::compile_native_executable_ex(
-                &native_modules,
-                &tmp_bin,
-                None,
-                contract_policy,
-                true,
-                true,
-            ) {
-                Ok(()) => {
-                    let output = std::process::Command::new(&tmp_bin).output()?;
-                    let _ = fs::remove_file(&tmp_bin);
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-
-                    for line in stdout.lines() {
-                        if let Some(rest) = line.strip_prefix("__SYNVRA_TEST_PASS__:") {
-                            if let Ok(idx) = rest.trim().parse::<usize>() {
-                                results.insert(idx, Ok(()));
-                            }
-                        } else if let Some(rest) = line.strip_prefix("__SYNVRA_TEST_FAIL__:") {
-                            if let Some((idx_s, msg)) = rest.split_once(':') {
-                                if let Ok(idx) = idx_s.trim().parse::<usize>() {
-                                    results.insert(idx, Err(msg.trim().to_string()));
-                                }
-                            }
-                        }
-                    }
-
-                    for (idx, (_, tname, _)) in selected_tests.iter().enumerate() {
-                        print!("test \"{}\" ... ", tname);
-                        match results.get(&idx) {
-                            Some(Ok(())) => {
-                                println!("ok");
-                                passed_tests += 1;
-                            }
-                            // Only trust compiler-internal stub marker (NEVER user assertion text containing "AOT001"!)
-                            Some(Err(msg)) if msg.starts_with(native_aot::INTERNAL_JVM_STUB_MARKER) => {
-                                println!("COMPILE_ONLY (JVM-only API; not executed on host)");
-                                compile_only_tests += 1;
-                            }
-                            Some(Err(msg)) => {
-                                println!("FAILED ({})", msg);
-                                failed_tests += 1;
-                            }
-                            None => {
-                                let detail = stderr.trim();
-                                if detail.is_empty() {
-                                    println!("FAILED (process exited with {})", output.status);
-                                } else {
-                                    println!("FAILED ({})", detail);
-                                }
-                                failed_tests += 1;
-                            }
-                        }
-                    }
-                }
-                Err(batch_err) => {
-                    for (idx, (_, tname, tbody)) in selected_tests.iter().enumerate() {
-                        print!("test \"{}\" ... ", tname);
-                        let single_mods = build_native_test_runner_modules(
-                            &all_modules,
-                            &[(tname.clone(), tbody.clone())],
-                        );
-                        let single_bin = tmp_bin.with_extension(format!("t{}", idx));
-                        match native_aot::compile_native_executable_ex(
-                            &single_mods,
-                            &single_bin,
-                            None,
-                            contract_policy,
-                            true,
-                            true,
-                        ) {
-                            Ok(()) => {
-                                let output = std::process::Command::new(&single_bin).output()?;
-                                let _ = fs::remove_file(&single_bin);
-                                let stdout = String::from_utf8_lossy(&output.stdout);
-                                if stdout.lines().any(|l| l.trim() == "__SYNVRA_TEST_PASS__:0") {
-                                    println!("ok");
-                                    passed_tests += 1;
-                                } else if let Some(fail_line) = stdout
-                                    .lines()
-                                    .find_map(|l| l.strip_prefix("__SYNVRA_TEST_FAIL__:0:"))
-                                {
-                                    let msg = fail_line.trim();
-                                    if msg.starts_with(native_aot::INTERNAL_JVM_STUB_MARKER) {
-                                        println!("COMPILE_ONLY (JVM-only API; not executed on host)");
-                                        compile_only_tests += 1;
-                                    } else {
-                                        println!("FAILED ({})", msg);
-                                        failed_tests += 1;
-                                    }
-                                } else {
-                                    let stderr = String::from_utf8_lossy(&output.stderr);
-                                    println!("FAILED ({})", stderr.trim());
-                                    failed_tests += 1;
-                                }
-                            }
-                            Err(e) if e.starts_with("AOT001:") => {
-                                println!("COMPILE_ONLY (JVM-only API; not executed on host)");
-                                compile_only_tests += 1;
-                            }
-                            Err(e) => {
-                                println!("FAILED (native test runner error: {}; batch: {})", e, batch_err);
-                                failed_tests += 1;
-                            }
-                        }
+            // One executable, one fresh process per test. stdout is solely user data.
+            // When renaming user `main()` -> `__synvra_orig_user_main`, rewrite ALL calls to `main()` too (Fixes #11!)
+            let mut modules = all_modules;
+            let mut renamed_main = false;
+            for m in &mut modules {
+                for f in &mut m.functions {
+                    if f.name == "main" {
+                        f.name = "__synvra_orig_user_main".into();
+                        renamed_main = true;
                     }
                 }
             }
+            if renamed_main {
+                for m in &mut modules {
+                    rewrite_main_calls_in_module(m, "__synvra_orig_user_main");
+                }
+                for (_, _, body) in &mut selected_tests {
+                    rewrite_ident_calls_in_stmts(body, "main", "__synvra_orig_user_main");
+                }
+            }
+            for (i, (owner, _, body)) in selected_tests.iter().enumerate() {
+                modules[*owner]
+                    .functions
+                    .push(make_test_fn(format!("__synvra_test_{i}"), body.clone()));
+            }
+            let codegen = || {
+                Codegen::with_sdk_and_contracts("TestRunner", SdkIndex::load_with_stubs(&all_stubs), contract_policy)
+            };
+            if !differential {
+                codegen().compile_modules(&modules)?.build()?;
+            }
+            struct TestFiles(PathBuf);
+            impl Drop for TestFiles {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let dir = std::env::temp_dir().join(format!(
+                "synvra_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir)?;
+            let workspace = TestFiles(dir);
+            let bin = workspace.0.join("runner");
+            native_aot::compile_native_executable_ex(
+                &modules,
+                &bin,
+                None,
+                contract_policy,
+                false,
+                selected_tests.len(),
+            )?;
+            for (idx, (owner, name, body)) in selected_tests.iter().enumerate() {
+                print!("test \"{name}\" ... ");
+                let output = std::process::Command::new(&bin).arg(idx.to_string()).output()?;
+                let passed = output.status.code() == Some(76);
+                let err = String::from_utf8_lossy(&output.stderr);
+                if differential {
+                    let cg = codegen();
+                    let entry = cg
+                        .compute_module_internal_name(
+                            &modules[*owner],
+                            modules.iter().filter(|m| !m.is_library).count() <= 1,
+                        )
+                        .replace("/", ".");
+                    modules[*owner]
+                        .functions
+                        .push(make_test_fn("main".into(), body.clone()));
+                    let dex = cg.compile_modules(&modules)?.build()?;
+                    modules[*owner].functions.pop();
+                    let path = workspace.0.join(format!("test_{idx}.dex"));
+                    fs::write(&path, dex)?;
+                    let mut permissions = fs::metadata(&path)?.permissions();
+                    permissions.set_readonly(true);
+                    fs::set_permissions(&path, permissions)?;
+                    let other = run_dex_with_dalvikvm(&path, &entry)
+                        .map_err(|e| format!("--differential requires dalvikvm: {e}"))?;
+                    if other.stdout != output.stdout || other.status.success() != passed {
+                        println!(
+                            "FAILED (DEX {}, AOT passed={}, stdout equal={}, DEX stderr={}, AOT stderr={})",
+                            other.status,
+                            passed,
+                            other.stdout == output.stdout,
+                            String::from_utf8_lossy(&other.stderr),
+                            err.trim()
+                        );
+                        failed_tests += 1;
+                        continue;
+                    }
+                }
+                if differential_ui {
+                    let (ui_ok, ui_stdout, ui_err) =
+                        ui::sim::run_differential_function(&modules, &format!("__synvra_test_{idx}"));
+                    let aot_stdout = String::from_utf8_lossy(&output.stdout);
+                    if ui_ok != passed || ui_stdout != aot_stdout {
+                        println!(
+                            "FAILED (UI passed={} vs AOT passed={}, stdout equal={}, UI err={})",
+                            ui_ok,
+                            passed,
+                            ui_stdout == aot_stdout,
+                            ui_err.unwrap_or_default()
+                        );
+                        failed_tests += 1;
+                        continue;
+                    }
+                }
+                if passed {
+                    passed_tests += 1;
+                    println!("ok");
+                } else if output.status.code() == Some(77) && err.starts_with(native_aot::INTERNAL_JVM_STUB_MARKER) {
+                    compile_only_tests += 1;
+                    println!("COMPILE_ONLY (JVM-only API)");
+                } else {
+                    failed_tests += 1;
+                    println!("FAILED ({} {})", output.status, err.trim());
+                }
+            }
 
-            let must_exec = require_execution || differential;
-            if failed_tests > 0 || (must_exec && compile_only_tests > 0) {
+            // Fail by default on unexecuted COMPILE_ONLY tests unless `--allow-compile-only` is explicitly passed (Fixes #1!)
+            let forbid_compile_only = !allow_compile_only || require_execution || differential || differential_ui;
+            if failed_tests > 0 || (forbid_compile_only && compile_only_tests > 0) {
                 println!(
                     "\ntest result: FAILED. {} passed; {} failed; {} compile-only (finished in {:.2?})",
                     passed_tests,
@@ -1596,7 +1750,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return Err(format!("{} test(s) failed", failed_tests).into());
                 } else {
                     return Err(format!(
-                        "{} test(s) were compile-only (--require-execution / --differential forbids unexecuted tests)",
+                        "TEST011: {} test(s) were compile-only (pass `--allow-compile-only` to permit unexecuted JVM-only tests)",
                         compile_only_tests
                     )
                     .into());
@@ -1618,9 +1772,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => {
             let _ = parse_contract_policy(&contracts)?;
-            let expanded = expand_inputs(&inputs);
+            let mut expanded = expand_inputs(&inputs);
             if expanded.is_empty() {
                 return Err("No .syn / .synvra files found to check".into());
+            }
+            let (dep_paths, _) = resolve_manifest_deps(&expanded)?;
+            for dep in dep_paths {
+                if !expanded.contains(&dep) {
+                    expanded.push(dep);
+                }
             }
             let opts = verifier::VerifyOptions {
                 allow_unused_imports,

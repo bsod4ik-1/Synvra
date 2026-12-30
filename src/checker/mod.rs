@@ -166,6 +166,9 @@ pub fn is_type_incompatible(expected: &Type, actual: &Type) -> bool {
     }
     let e = normalize_type(expected);
     let a = normalize_type(actual);
+    if is_numeric_type(e) && matches!(a, Type::Void | Type::Custom(_) | Type::Class(_)) {
+        return true;
+    }
     if matches!(e, Type::Inferred)
         || matches!(a, Type::Inferred)
         || matches!(e, Type::Class(d) if d == "Ljava/lang/Object;")
@@ -207,6 +210,7 @@ pub struct BorrowChecker<'a> {
     method_consumes_self: HashMap<(String, String), bool>,
     fn_consume_params: HashMap<String, Vec<bool>>,
     current_return_type: Type,
+    current_fn_name: String,
     current_thread_affinity: Option<ThreadAffinity>,
     in_async_fn: bool,
     in_initializer: bool,
@@ -237,6 +241,7 @@ impl BorrowChecker<'static> {
             method_consumes_self: HashMap::new(),
             fn_consume_params: HashMap::new(),
             current_return_type: Type::Void,
+            current_fn_name: String::new(),
             current_thread_affinity: None,
             in_async_fn: true,
             in_initializer: false,
@@ -264,6 +269,7 @@ impl<'a> BorrowChecker<'a> {
             method_consumes_self: HashMap::new(),
             fn_consume_params: HashMap::new(),
             current_return_type: Type::Void,
+            current_fn_name: String::new(),
             current_thread_affinity: None,
             in_async_fn: true,
             in_initializer: false,
@@ -489,6 +495,28 @@ impl<'a> BorrowChecker<'a> {
             self.check_function(&hook.function, false);
         }
 
+        // Check `test "name":` blocks with full static type & borrow analysis (Fixes #6!)
+        for test in &module.tests {
+            let synth = FunctionDef {
+                name: format!("test \"{}\"", test.name),
+                receiver: None,
+                params: vec![],
+                return_type: Type::Void,
+                preconditions: vec![],
+                postconditions: vec![],
+                body: test.body.clone(),
+                is_async: false,
+                is_static: true,
+                is_inline: false,
+                takes_self: false,
+                consumes_self: false,
+                thread_affinity: None,
+                deleted_reason: None,
+                deprecated_reason: None,
+            };
+            self.check_function(&synth, false);
+        }
+
         self.exit_scope();
 
         if self.errors.is_empty() {
@@ -697,6 +725,7 @@ impl<'a> BorrowChecker<'a> {
         let prev_loop = self.loop_depth;
         let prev_lock = self.lock_depth;
         let prev_ret = std::mem::replace(&mut self.current_return_type, func.return_type.clone());
+        let prev_fn = std::mem::replace(&mut self.current_fn_name, func.name.clone());
         let prev_aff = std::mem::replace(&mut self.current_thread_affinity, func.thread_affinity);
         self.in_async_fn = func.is_async;
         self.loop_depth = 0;
@@ -739,6 +768,7 @@ impl<'a> BorrowChecker<'a> {
         self.loop_depth = prev_loop;
         self.lock_depth = prev_lock;
         self.current_return_type = prev_ret;
+        self.current_fn_name = prev_fn;
         self.current_thread_affinity = prev_aff;
         self.exit_scope();
     }
@@ -802,22 +832,35 @@ impl<'a> BorrowChecker<'a> {
                     ));
                 }
                 let inferred_type = self.infer_expr_type(value);
+                let existing_type = self.find_var(target).map(|v| v.var_type.clone());
+                let ctx_fn = if self.current_fn_name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in '{}'", self.current_fn_name)
+                };
                 if let Some(exp) = explicit_type {
                     if is_type_incompatible(exp, &inferred_type) {
                         self.errors.push(format!(
-                            "TYPE008: Cannot assign incompatible type {:?} to variable '{}' of type {:?}",
-                            inferred_type, target, exp
+                            "TYPE008: Cannot assign incompatible type {:?} to variable '{}' of type {:?}{}",
+                            inferred_type, target, exp, ctx_fn
                         ));
                     }
-                } else if let Some(existing) = self.find_var(target) {
-                    if is_type_incompatible(&existing.var_type, &inferred_type) {
+                } else if let Some(ref existing_ty) = existing_type {
+                    if is_type_incompatible(existing_ty, &inferred_type) {
                         self.errors.push(format!(
-                            "TYPE008: Cannot assign incompatible type {:?} to variable '{}' of type {:?}",
-                            inferred_type, target, existing.var_type
+                            "TYPE008: Cannot assign incompatible type {:?} to variable '{}' of type {:?}{}",
+                            inferred_type, target, existing_ty, ctx_fn
                         ));
                     }
                 }
-                let final_type = explicit_type.clone().unwrap_or(inferred_type);
+                // Preserve an existing variable's declared static type across untyped reassignments!
+                let final_type = if let Some(exp) = explicit_type {
+                    exp.clone()
+                } else if let Some(ex) = existing_type.filter(|t| *t != Type::Inferred) {
+                    ex
+                } else {
+                    inferred_type
+                };
 
                 // Check if right-hand side is a move of a No-GC or linear value
                 if let Expr::Ident(source_var) = value {
@@ -1573,6 +1616,9 @@ impl<'a> BorrowChecker<'a> {
             Expr::StringInterp(_) => Type::Str,
             Expr::Call { callee, .. } => {
                 if let Expr::Ident(name) = &**callee {
+                    if matches!(name.as_str(), "print" | "println") {
+                        return Type::Void;
+                    }
                     if self.lookup_type(name).is_some() {
                         return Type::Custom(name.clone());
                     }
@@ -1707,7 +1753,7 @@ fn collect_type_symbols(ty: &Type, used: &mut HashSet<String>) {
     }
 }
 
-fn collect_stmt_symbols(stmt: &Stmt, used: &mut HashSet<String>) {
+pub(crate) fn collect_stmt_symbols(stmt: &Stmt, used: &mut HashSet<String>) {
     match stmt {
         Stmt::Assign { explicit_type, value, .. } => {
             if let Some(ty) = explicit_type {

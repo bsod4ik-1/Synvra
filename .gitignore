@@ -5,3 +5,6 @@
 *.sstub
 *.synpkg
 /dist
+dist/
+.synvra/
+.synvra_cache/

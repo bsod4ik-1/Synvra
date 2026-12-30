@@ -47,8 +47,12 @@ synvra fix examples/ui_panel.syn --write --json
 # Continuous background self-verification (.synvra/diagnostics.json, preview.txt, preview.png, status.txt)
 synvra watch .
 
-# Execute `test "name":` unit tests with per-test global isolation (`--require-execution` / `--differential`)
-synvra test tests.syn --require-execution
+# Execute `test "name":` unit tests with per-test global isolation (fails on COMPILE_ONLY unless --allow-compile-only)
+synvra test tests.syn
+synvra test tests.syn --allow-compile-only
+# Differential testing across Native AOT, DEX (dalvikvm/dalvikvm64), and AST/UI Simulator
+synvra test tests.syn --differential
+synvra test tests.syn --differential-ui
 
 # Instant incremental build to DEX v039, .synpkg bundle, or Native AOT (-O3) executable
 synvra build examples/ui_panel.syn --incremental -o classes.dex

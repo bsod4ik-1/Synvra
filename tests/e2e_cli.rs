@@ -244,9 +244,14 @@ fn test_bidirectional_java_interop_dex_generation() {
         .expect("javac JavaHost failed");
     assert!(javac_host.success());
 
-    let d8_status = Command::new("cmd")
-        .args(["/C"])
-        .arg(&d8_bat)
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(&d8_bat);
+        c
+    } else {
+        Command::new(&d8_bat)
+    };
+    let d8_status = command
         .args(["--min-api", "31", "--output"])
         .arg(&tmp_dir)
         .arg(host_out.join("JavaHost.class"))

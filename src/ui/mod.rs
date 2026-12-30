@@ -7,7 +7,43 @@ pub mod sim;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expr, Literal, Module, UiDecl, UiNode, UiProp, UnaryOp};
+use crate::ast::{Expr, Literal, Module, Type, UiDecl, UiNode, UiProp, UnaryOp};
+
+#[derive(Clone, Debug)]
+pub struct UiFnSig {
+    pub min_args: usize,
+    pub first_param: Option<Type>,
+}
+
+pub fn collect_known_function_sigs(modules: &[Module]) -> HashMap<String, UiFnSig> {
+    let mut sigs = HashMap::new();
+    for m in modules {
+        for f in &m.functions {
+            let params: Vec<_> = f.params.iter().filter(|p| p.name != "self").collect();
+            let min_args = params.iter().filter(|p| p.default_value.is_none()).count();
+            let sig = UiFnSig {
+                min_args,
+                first_param: params.first().map(|p| p.param_type.clone()),
+            };
+            sigs.insert(f.name.clone(), sig.clone());
+            sigs.insert(format!("{}.{}", m.name, f.name), sig);
+        }
+        for t in &m.types {
+            for method in &t.methods {
+                let params: Vec<_> = method.params.iter().filter(|p| p.name != "self").collect();
+                let min_args = params.iter().filter(|p| p.default_value.is_none()).count();
+                sigs.insert(
+                    format!("{}.{}", t.name, method.name),
+                    UiFnSig {
+                        min_args,
+                        first_param: params.first().map(|p| p.param_type.clone()),
+                    },
+                );
+            }
+        }
+    }
+    sigs
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiSeverity {
@@ -291,6 +327,16 @@ pub fn verify_module_ui_with_targets(
     known_functions: &HashSet<String>,
     known_ui_targets: &HashSet<String>,
 ) -> Vec<UiDiagnostic> {
+    let local_sigs = collect_known_function_sigs(std::slice::from_ref(module));
+    verify_module_ui_with_sigs(module, known_functions, &local_sigs, known_ui_targets)
+}
+
+pub fn verify_module_ui_with_sigs(
+    module: &Module,
+    known_functions: &HashSet<String>,
+    known_sigs: &HashMap<String, UiFnSig>,
+    known_ui_targets: &HashSet<String>,
+) -> Vec<UiDiagnostic> {
     let mut diags = Vec::new();
     let mut seen_decl_names = HashSet::new();
     let mut referenced_routes: HashSet<String> = HashSet::new();
@@ -333,7 +379,9 @@ pub fn verify_module_ui_with_targets(
             None,
             &decl.props,
             &parent_bg,
+            1.0,
             known_functions,
+            known_sigs,
             known_ui_targets,
             &mut referenced_routes,
             &mut diags,
@@ -346,7 +394,11 @@ pub fn verify_module_ui_with_targets(
                 child,
                 1,
                 &parent_bg,
+                get_prop(&decl.props, "opacity")
+                    .and_then(|p| expr_as_f64(&p.value))
+                    .unwrap_or(1.0),
                 known_functions,
+                known_sigs,
                 known_ui_targets,
                 &mut referenced_routes,
                 &mut seen_ids,
@@ -393,7 +445,9 @@ fn validate_props(
     widget_id: Option<&str>,
     props: &[UiProp],
     inherited_bg: &str,
+    parent_opacity: f64,
     known_functions: &HashSet<String>,
+    known_sigs: &HashMap<String, UiFnSig>,
     known_ui_targets: &HashSet<String>,
     referenced_routes: &mut HashSet<String>,
     diags: &mut Vec<UiDiagnostic>,
@@ -516,6 +570,92 @@ fn validate_props(
                             )),
                             widget_id: wid.clone(),
                         });
+                    } else if let Some(sig) = known_sigs.get(fn_name) {
+                        // UI040: Validate event callback arity & payload type BEFORE runtime/build!
+                        let sig_err: Option<String> = match (widget_kind, p.key.as_str()) {
+                            (Some("button" | "icon_button" | "fab" | "menu_item"), "on_click" | "on_select") => {
+                                if sig.min_args > 0 {
+                                    Some(format!(
+                                        "Click handler '{}' requires {} argument(s), but click events pass 0",
+                                        fn_name, sig.min_args
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            (Some("slider"), "on_change") => {
+                                if sig.min_args > 1 {
+                                    Some(format!(
+                                        "Slider handler '{}' requires {} argument(s) (max 1 numeric parameter)",
+                                        fn_name, sig.min_args
+                                    ))
+                                } else if sig.min_args == 1 {
+                                    match sig.first_param.as_ref() {
+                                        Some(
+                                            Type::Inferred | Type::F64 | Type::F32 | Type::I32 | Type::I64
+                                                | Type::I16 | Type::I8 | Type::U8 | Type::U16,
+                                        )
+                                        | None => None,
+                                        Some(other) => Some(format!(
+                                            "Slider handler '{}' expects {:?}, but slider passes a numeric value",
+                                            fn_name, other
+                                        )),
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            (Some("input" | "textarea"), "on_change" | "on_submit") => {
+                                if sig.min_args > 1 {
+                                    Some(format!(
+                                        "Input handler '{}' requires {} argument(s) (max 1 `str` parameter)",
+                                        fn_name, sig.min_args
+                                    ))
+                                } else if sig.min_args == 1 {
+                                    match sig.first_param.as_ref() {
+                                        Some(Type::Inferred | Type::Str) | None => None,
+                                        Some(Type::Custom(s)) if s == "String" || s == "str" => None,
+                                        Some(other) => Some(format!(
+                                            "Input handler '{}' expects {:?}, but input passes `str`",
+                                            fn_name, other
+                                        )),
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            (Some("toggle" | "switch" | "checkbox" | "radio"), "on_change") => {
+                                if sig.min_args > 1 {
+                                    Some(format!(
+                                        "Toggle handler '{}' requires {} argument(s) (max 1 `bool` parameter)",
+                                        fn_name, sig.min_args
+                                    ))
+                                } else if sig.min_args == 1 {
+                                    match sig.first_param.as_ref() {
+                                        Some(Type::Inferred | Type::Bool) | None => None,
+                                        Some(other) => Some(format!(
+                                            "Toggle handler '{}' expects {:?}, but toggle passes `bool`",
+                                            fn_name, other
+                                        )),
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(msg) = sig_err {
+                            diags.push(UiDiagnostic {
+                                severity: UiSeverity::Error,
+                                code: "UI040".to_string(),
+                                ui_name: ui_name.to_string(),
+                                line: p.line,
+                                col: p.col,
+                                message: msg,
+                                hint: Some("Match callback signature to the widget event (`()` or typed single parameter).".to_string()),
+                                widget_id: wid.clone(),
+                            });
+                        }
                     }
                 }
                 Expr::MemberAccess { object, member } => {
@@ -556,22 +696,31 @@ fn validate_props(
     }
 
     // UI026 + UI032: Real alpha-composited WCAG 2.1 contrast check (including default #FFFFFF text on custom-bg buttons/labels!)
-    let effective_bg = bg_color
-        .as_ref()
-        .map(|(c, _, _)| c.as_str())
-        .unwrap_or(inherited_bg);
-    let fg_opacity = get_prop(props, "opacity")
-        .and_then(|p| expr_as_f64(&p.value))
-        .unwrap_or(1.0);
+    let effective_bg = bg_color.as_ref().map(|(c, _, _)| c.as_str()).unwrap_or(
+        if matches!(widget_kind, Some("button" | "fab" | "icon_button")) {
+            "#6750A4"
+        } else {
+            inherited_bg
+        },
+    );
+    let fg_opacity = parent_opacity
+        * get_prop(props, "opacity")
+            .and_then(|p| expr_as_f64(&p.value))
+            .unwrap_or(1.0);
     let has_text_surface = matches!(
         widget_kind,
         Some("button" | "icon_button" | "fab" | "menu_item" | "header" | "text" | "label" | "subtitle")
     );
     let effective_fg: Option<(String, usize, usize)> = if let Some(ref f) = fg_color {
         Some(f.clone())
-    } else if has_text_surface && bg_color.is_some() {
-        let (_, bl, bc) = bg_color.as_ref().unwrap();
-        Some(("#FFFFFF".to_string(), *bl, *bc))
+    } else if has_text_surface {
+        let color = if matches!(widget_kind, Some("text" | "label" | "subtitle")) {
+            "#D7DAE2"
+        } else {
+            "#FFFFFF"
+        };
+        let (line, col) = props.first().map(|p| (p.line, p.col)).unwrap_or((1, 1));
+        Some((color.into(), line, col))
     } else {
         None
     };
@@ -617,7 +766,9 @@ fn verify_node(
     node: &UiNode,
     depth: usize,
     inherited_bg: &str,
+    parent_opacity: f64,
     known_functions: &HashSet<String>,
+    known_sigs: &HashMap<String, UiFnSig>,
     known_ui_targets: &HashSet<String>,
     referenced_routes: &mut HashSet<String>,
     seen_ids: &mut HashMap<String, usize>,
@@ -695,7 +846,9 @@ fn verify_node(
         wid.as_deref(),
         &node.props,
         &cur_bg,
+        parent_opacity,
         known_functions,
+        known_sigs,
         known_ui_targets,
         referenced_routes,
         diags,
@@ -849,35 +1002,58 @@ fn verify_node(
                     hint: Some("Ensure `min < max` on slider widgets.".to_string()),
                     widget_id: wid.clone(),
                 });
-            } else if let Some(val) = cur_v {
-                if val < lo || val > hi {
-                    diags.push(UiDiagnostic {
-                        severity: UiSeverity::Error,
-                        code: "UI017".to_string(),
-                        ui_name: ui_name.to_string(),
-                        line: node.line,
-                        col: node.col,
-                        message: format!("Slider value ({}) is outside [min={}, max={}]", val, lo, hi),
-                        hint: Some(format!("Clamp value between {} and {}.", lo, hi)),
-                        widget_id: wid.clone(),
-                    });
-                } else if let Some(st) = step_v {
+            } else {
+                // UI043: Warn when `max` is unreachable from `min` given `step`
+                if let Some(st) = step_v {
                     if st > 0.0 {
-                        let rem = ((val - lo) / st).fract().abs();
-                        if rem > 1e-6 && (1.0 - rem) > 1e-6 {
+                        let span_rem = ((hi - lo) / st).fract().abs();
+                        if span_rem > 1e-6 && (1.0 - span_rem) > 1e-6 {
                             diags.push(UiDiagnostic {
-                                severity: UiSeverity::Error,
-                                code: "UI051".to_string(),
+                                severity: UiSeverity::Warning,
+                                code: "UI043".to_string(),
                                 ui_name: ui_name.to_string(),
                                 line: node.line,
                                 col: node.col,
                                 message: format!(
-                                    "Slider value ({}) is not aligned to step {} from min {}",
-                                    val, st, lo
+                                    "Slider max ({}) is unreachable from min ({}) with step ({})",
+                                    hi, lo, st
                                 ),
-                                hint: Some(format!("Pick a value matching `{} + k * {}`.", lo, st)),
+                                hint: Some("Choose a `step` that evenly divides `(max - min)`.".to_string()),
                                 widget_id: wid.clone(),
                             });
+                        }
+                    }
+                }
+                if let Some(val) = cur_v {
+                    if val < lo || val > hi {
+                        diags.push(UiDiagnostic {
+                            severity: UiSeverity::Error,
+                            code: "UI017".to_string(),
+                            ui_name: ui_name.to_string(),
+                            line: node.line,
+                            col: node.col,
+                            message: format!("Slider value ({}) is outside [min={}, max={}]", val, lo, hi),
+                            hint: Some(format!("Clamp value between {} and {}.", lo, hi)),
+                            widget_id: wid.clone(),
+                        });
+                    } else if let Some(st) = step_v {
+                        if st > 0.0 {
+                            let rem = ((val - lo) / st).fract().abs();
+                            if rem > 1e-6 && (1.0 - rem) > 1e-6 {
+                                diags.push(UiDiagnostic {
+                                    severity: UiSeverity::Error,
+                                    code: "UI051".to_string(),
+                                    ui_name: ui_name.to_string(),
+                                    line: node.line,
+                                    col: node.col,
+                                    message: format!(
+                                        "Slider value ({}) is not aligned to step {} from min {}",
+                                        val, st, lo
+                                    ),
+                                    hint: Some(format!("Pick a value matching `{} + k * {}`.", lo, st)),
+                                    widget_id: wid.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -917,7 +1093,12 @@ fn verify_node(
             child,
             depth + 1,
             &cur_bg,
+            parent_opacity
+                * get_prop(&node.props, "opacity")
+                    .and_then(|p| expr_as_f64(&p.value))
+                    .unwrap_or(1.0),
             known_functions,
+            known_sigs,
             known_ui_targets,
             referenced_routes,
             seen_ids,

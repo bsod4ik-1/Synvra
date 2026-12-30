@@ -93,20 +93,21 @@ Whenever `synvra watch .` is running in the background (or after any `synvra ver
 | Code | Category | What It Catches Before Compilation |
 | :--- | :--- | :--- |
 | `SYN001` | `syntax` | Invalid UTF-8 or lexer/parser errors with source snippet, caret, and fix hint |
-| `TYPE001`–`TYPE007` | `types` | Incompatible return types (`return "text"` in `-> i32`), undefined variables, incompatible conditional branch types |
-| `SEM001` | `semantic` | Borrow/conditional move-after-use, linear ownership leaks, `await` in `sync fn`, contracts, `@main_thread`/`@worker` races, `@delete`, unused imports |
-| `DEX001` / `AOT001`–`AOT004` | `backend` | DEX register limit overflow (`>= 200` locals), unsupported Native AOT constructs (`--target native`), missing cross-compiler triple, missing `main()` |
-| `CALL002`–`CALL004` | `call` | Wrong argument count (`min..=max` with defaults), direct unconditional infinite recursion (short-circuit aware), `@deprecated` calls |
-| `FLOW001`–`FLOW008` | `control-flow` | Unreachable dead code, non-void missing `return`, constant conditions (`if true`/`x == x`), infinite `while true` without exit, constant-folded division/modulo by `0` (`3 - 3`), empty `catch` swallowing errors, unused locals, global shadowing |
-| `SAFE001`–`SAFE004` | `safety` | Definite `null` dereference, negative or static out-of-bounds array index (`arr[-1]`, `[1,2][5]`, `newIntArray(2)[2]`, branch-scoped), empty/inverted ranges (`10..5`), empty `asm:` |
-| `MEM001`–`MEM007` | `memory` | Unclosed `Bitmap`/`Cursor`/`Stream`/`Socket` leaks, static `Context`/`Activity`/`View` leaks, `Paint`/`Path`/`Rect`/`Matrix` allocation in `onDraw`/loops, double-close (`MEM006`), single-branch close (`MEM007`) |
-| `PERF001`–`PERF004` | `perf` | Deep nested loops (`>= 3`), string concatenation inside loops, blocking file I/O on `@main_thread` |
+| `TYPE001`–`TYPE015` | `types` | Incompatible return/assign/argument types (`TYPE001`/`TYPE008`/`TYPE009`), narrowing declaration & reassignment (`TYPE002`/`TYPE015`), undefined variables (`TYPE006`), incompatible branch types (`TYPE007`) |
+| `SEM001` | `semantic` | Borrow/conditional move-after-use, linear ownership leaks, `await` in `sync fn`, contracts, `@main_thread`/`@worker` races, `@delete`, unused imports, full type/borrow analysis inside `test` blocks |
+| `DEX001`–`DEX002` / `AOT001`–`AOT012` | `backend` | DEX local (`>=200`) & param (`>55`) register limits, unsupported Native AOT constructs (`--target native`), single-eval `??` (`AOT010`), left-to-right arg sequencing (`AOT011`), selective `volatile` (`AOT012`) |
+| `CALL001`–`CALL004` | `call` | Unknown function calls (`CALL001`), wrong argument count (`min..=max`), direct unconditional infinite recursion (short-circuit aware), `@deprecated`/`@delete` calls |
+| `FLOW001`–`FLOW010` | `control-flow` | Unreachable dead code, non-void missing `return`, constant conditions (`if true`/`x == x`), infinite `while true`, constant-folded div/mod by `0`, empty `catch`, unused locals, global shadowing, post-branch nullable state (`FLOW010`) |
+| `SAFE001`–`SAFE010` | `safety` | Definite/branch-merged `null` dereference (`SAFE001`), static & conditional-branch min-length array bounds (`SAFE002`/`SAFE010`), empty/inverted ranges (`SAFE003`), empty `asm:` |
+| `MEM001`–`MEM011` | `memory` | Unclosed resources, static Android `Context`/`Activity` leaks, draw-loop allocs, double-close (`MEM006`), single-branch close (`MEM007`), linear loop allocs without `arena` (`MEM010`), O(1) stack+scratch non-escaping loop strings (`MEM011`) |
+| `TEST010`–`TEST011` | `test` | JVM-only APIs inside native tests (`TEST010`), compile-only tests failing by default unless `--allow-compile-only` (`TEST011`) |
+| `PERF001`–`PERF010` | `perf` | Deep nested loops (`>= 3`), string concat in loops, loop-invariant array literals, blocking file I/O on `@main_thread` |
 | `SEC001`–`SEC003` | `security` | Hardcoded API keys/tokens in plaintext (suggests `comptime encrypt(...)`), blocking I/O or `Thread.sleep` on `@main_thread` (Android ANR), duplicate functions/types/globals |
 | `PATH001`–`PATH002` | `path` | Missing CLI `-s` stub, `stub "..."`, or `comptime embed("...")` / `embedBytes("...")` files on disk |
 | `IMP001`–`IMP002` | `import` | Missing sibling `.Module` file or unknown JVM/Android class in loaded stubs |
 | `HOOK001` | `hook` | `@hook`/`@before`/`@after` target method missing in loaded SDK/stubs |
-| `FFI001`–`FFI005` | `native` | Non-FFI-safe types, missing `.so` library, or declared symbol NOT exported in actual `.so` ELF `.dynsym` |
-| `UI001`–`UI036` | `ui:<Name>` | Duplicate names/IDs, unknown widgets/props with typo hints, invalid hex colors, real WCAG 2.1 low contrast (`UI032`), missing `on_click`/`route`, undefined handlers, broken `route` targets, unreachable secondary screens (`UI036`), tiny touch targets (`<36px`), slider bounds/step (`UI051`), deep nesting (`>10`), sibling bounding-box overlaps, misaligned row heights, clipped ASCII/Cyrillic labels, recursive nested overflow |
+| `FFI001`–`FFI006` | `native` | Non-FFI-safe types, missing `.so` library, exported ELF symbol mismatch, cross-compilation arch mismatch |
+| `UI001`–`UI051` | `ui:<Name>` | Duplicate names/IDs, unknown widgets/props with typo hints, invalid colors, alpha-composited WCAG 2.1 contrast (`UI032`), missing handlers/broken routes, incompatible callback signatures (`UI040`), simulator expression checks (`UI041`/`UI042`), unreachable slider max (`UI043`), slider bounds/step (`UI051`), overlaps (`UI029`), clipping (`UI031`/`UI034`), recursive overflow (`UI020`/`UI021`/`UI035`) |
 
 ---
 
@@ -274,7 +275,7 @@ synvra build <files> -o classes.dex [--incremental]     # Direct AST-to-DEX v039
 synvra build <files> --target bundle -o out.synpkg      # Bundle DEX + native libs/*.so
 synvra build <files> --target native [--triple T] -o bin # Standalone C11 -O3 Native AOT executable (with real dlopen FFI)
 synvra run <files>                                      # Compile via Native AOT and execute immediately
-synvra test <files> [--filter name] [--require-execution] [--differential]  # Isolated Native AOT execution + DEX check
+synvra test <files> [--filter name] [--allow-compile-only] [--differential] [--differential-ui]  # Isolated Native AOT execution + DEX/UI parity
 synvra native inspect <lib.so> [--filter sym]           # Inspect ELF .so exported symbols
 synvra native build <src.c|cpp|rs> [--target T] -o libs/arm64-v8a  # Compile native .so library
 synvra stubs <app.apk> -f pkg/ -o app.sstub             # Extract APK/JAR/DEX stub index

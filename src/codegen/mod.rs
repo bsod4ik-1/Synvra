@@ -505,6 +505,12 @@ impl Codegen {
         direct
     }
 
+    // Per-unit aliases shadow the shared module table. Avoid copying all
+    // module names into every unit during both signature and body passes.
+    fn lookup_import(&self, name: &str) -> Option<&String> {
+        self.imports.get(name).or_else(|| self.module_classes.get(name))
+    }
+
     fn register_imports(
         &mut self,
         imports: &[ImportSpec],
@@ -546,10 +552,9 @@ impl Codegen {
             ("HookEntry", "synvra/hook/HookEntry"),
             ("SynvraXposedHook", "synvra/hook/SynvraXposedHook"),
         ] {
-            self.imports.insert(short.to_string(), full.to_string());
-        }
-        for (k, v) in &self.module_classes {
-            self.imports.insert(k.clone(), v.clone());
+            if !self.module_classes.contains_key(short) {
+                self.imports.insert(short.to_string(), full.to_string());
+            }
         }
         for (k, v) in local_aliases {
             self.imports.insert(k.clone(), v.clone());
@@ -578,16 +583,14 @@ impl Codegen {
                 })
                 .collect();
             for (leaf, full_internal) in nested_types {
-                self.imports.entry(leaf).or_insert(full_internal);
+                if !self.module_classes.contains_key(&leaf) {
+                    self.imports.entry(leaf).or_insert(full_internal);
+                }
             }
         }
     }
 
-    fn compute_module_internal_name(
-        &self,
-        module: &Module,
-        is_single: bool,
-    ) -> String {
+    pub(crate) fn compute_module_internal_name(&self, module: &Module, is_single: bool) -> String {
         let default_internal = self
             .class_name
             .strip_prefix('L')
@@ -2024,11 +2027,11 @@ impl Codegen {
                 .unwrap_or("Main")
                 .to_string();
         }
-        if let Some(mapped) = self.imports.get(name) {
+        if let Some(mapped) = self.lookup_import(name) {
             return mapped.clone();
         }
         if let Some((head, tail)) = name.split_once('.') {
-            if let Some(base) = self.imports.get(head).cloned() {
+            if let Some(base) = self.lookup_import(head).cloned() {
                 let pkg_candidate = format!("{}/{}", base, tail.replace('.', "/"));
                 if self.has_known_class(&pkg_candidate) {
                     return pkg_candidate;
@@ -2388,7 +2391,7 @@ impl Codegen {
                     {
                         return m.ret_desc;
                     }
-                    if let Some(cls) = self.imports.get(fn_name).cloned() {
+                    if let Some(cls) = self.lookup_import(fn_name).cloned() {
                         if let Some(td) = self.type_decls.get(&cls).cloned() {
                             if Self::is_unboxed_value_struct(&td) {
                                 return self.resolve_type_desc(&Type::Custom(fn_name.clone()));
@@ -4841,7 +4844,7 @@ impl Codegen {
                             .to_string(),
                     );
                 }
-                if let Some(mapped) = self.imports.get(name) {
+                if let Some(mapped) = self.lookup_import(name) {
                     return Some(mapped.clone());
                 }
                 let candidate = format!("java/lang/{}", name);
@@ -5513,23 +5516,8 @@ impl Codegen {
                     if *lv >= i32::MIN as i64 && *lv <= i32::MAX as i64
                         && *rv >= i32::MIN as i64 && *rv <= i32::MAX as i64
                     {
-                        let a = *lv as i32;
-                        let b = *rv as i32;
-                        let folded = match op {
-                            BinaryOp::Sub => Some(a.wrapping_sub(b)),
-                            BinaryOp::Mul => Some(a.wrapping_mul(b)),
-                            BinaryOp::Div if b != 0 && !(a == i32::MIN && b == -1) => Some(a.wrapping_div(b)),
-                            BinaryOp::Mod if b != 0 && !(a == i32::MIN && b == -1) => Some(a.wrapping_rem(b)),
-                            BinaryOp::And => Some(a & b),
-                            BinaryOp::Or => Some(a | b),
-                            BinaryOp::Xor => Some(a ^ b),
-                            BinaryOp::Shl => Some(a.wrapping_shl(b as u32)),
-                            BinaryOp::Shr => Some(a.wrapping_shr(b as u32)),
-                            BinaryOp::Ushr => Some(((a as u32).wrapping_shr(b as u32)) as i32),
-                            _ => None,
-                        };
-                        if let Some(res) = folded {
-                            return self.compile_literal(&Literal::Int(res as i64), asm);
+                        if let Some(res) = crate::ast::integer_binary(op, *lv, *rv, false) {
+                            return self.compile_literal(&res, asm);
                         }
                     }
                 }
@@ -7447,7 +7435,7 @@ impl Codegen {
         }
 
         // 2. Synvra type (`struct`/`class`/`module`) or imported Java constructor (`StringBuilder()`, `BlurHookBridge()`, etc.)
-        if let Some(cls_internal) = self.imports.get(&func_name).cloned() {
+        if let Some(cls_internal) = self.lookup_import(&func_name).cloned() {
             let is_synvra_ctor = self.all_class_ctors.contains_key(&cls_internal);
             let is_java_ctor = !self.type_decls.contains_key(&cls_internal)
                 && !self.module_classes.values().any(|v| v == &cls_internal)
@@ -7716,77 +7704,17 @@ impl Codegen {
                 let r = self.eval_comptime_expr(right)?;
                 match (l, r) {
                     (Literal::Int(a), Literal::Int(b)) => {
-                        // Unified bit-width rules across DEX, Native AOT, and comptime:
-                        // If both operands fit in i32, use 32-bit two's-complement wrapping arithmetic
-                        // (so `comptime (2147483647 + 1) == -2147483648` matches runtime!);
-                        // if either operand exceeds i32 range (e.g. `4294967296`), use full 64-bit i64!
-                        let wide = a < i32::MIN as i64
-                            || a > i32::MAX as i64
-                            || b < i32::MIN as i64
-                            || b > i32::MAX as i64;
-                        if wide {
-                            match op {
-                                BinaryOp::Add => Some(Literal::Int(a.wrapping_add(b))),
-                                BinaryOp::Sub => Some(Literal::Int(a.wrapping_sub(b))),
-                                BinaryOp::Mul => Some(Literal::Int(a.wrapping_mul(b))),
-                                BinaryOp::Div if b != 0 && !(a == i64::MIN && b == -1) => {
-                                    Some(Literal::Int(a.wrapping_div(b)))
-                                }
-                                BinaryOp::Mod if b != 0 && !(a == i64::MIN && b == -1) => {
-                                    Some(Literal::Int(a.wrapping_rem(b)))
-                                }
-                                BinaryOp::And => Some(Literal::Int(a & b)),
-                                BinaryOp::Or => Some(Literal::Int(a | b)),
-                                BinaryOp::Xor => Some(Literal::Int(a ^ b)),
-                                BinaryOp::Shl => Some(Literal::Int(a.wrapping_shl((b as u32) & 63))),
-                                BinaryOp::Shr => Some(Literal::Int(a.wrapping_shr((b as u32) & 63))),
-                                BinaryOp::Ushr => {
-                                    Some(Literal::Int(((a as u64).wrapping_shr((b as u32) & 63)) as i64))
-                                }
-                                BinaryOp::Eq => Some(Literal::Bool(a == b)),
-                                BinaryOp::Ne => Some(Literal::Bool(a != b)),
-                                BinaryOp::Lt => Some(Literal::Bool(a < b)),
-                                BinaryOp::Le => Some(Literal::Bool(a <= b)),
-                                BinaryOp::Gt => Some(Literal::Bool(a > b)),
-                                BinaryOp::Ge => Some(Literal::Bool(a >= b)),
-                                _ => None,
-                            }
-                        } else {
-                            let ai = a as i32;
-                            let bi = b as i32;
-                            match op {
-                                BinaryOp::Add => Some(Literal::Int(ai.wrapping_add(bi) as i64)),
-                                BinaryOp::Sub => Some(Literal::Int(ai.wrapping_sub(bi) as i64)),
-                                BinaryOp::Mul => Some(Literal::Int(ai.wrapping_mul(bi) as i64)),
-                                BinaryOp::Div if bi != 0 && !(ai == i32::MIN && bi == -1) => {
-                                    Some(Literal::Int(ai.wrapping_div(bi) as i64))
-                                }
-                                BinaryOp::Mod if bi != 0 && !(ai == i32::MIN && bi == -1) => {
-                                    Some(Literal::Int(ai.wrapping_rem(bi) as i64))
-                                }
-                                BinaryOp::And => Some(Literal::Int((ai & bi) as i64)),
-                                BinaryOp::Or => Some(Literal::Int((ai | bi) as i64)),
-                                BinaryOp::Xor => Some(Literal::Int((ai ^ bi) as i64)),
-                                BinaryOp::Shl => Some(Literal::Int(ai.wrapping_shl((bi as u32) & 31) as i64)),
-                                BinaryOp::Shr => Some(Literal::Int(ai.wrapping_shr((bi as u32) & 31) as i64)),
-                                BinaryOp::Ushr => {
-                                    Some(Literal::Int(((ai as u32).wrapping_shr((bi as u32) & 31)) as i32 as i64))
-                                }
-                                BinaryOp::Eq => Some(Literal::Bool(ai == bi)),
-                                BinaryOp::Ne => Some(Literal::Bool(ai != bi)),
-                                BinaryOp::Lt => Some(Literal::Bool(ai < bi)),
-                                BinaryOp::Le => Some(Literal::Bool(ai <= bi)),
-                                BinaryOp::Gt => Some(Literal::Bool(ai > bi)),
-                                BinaryOp::Ge => Some(Literal::Bool(ai >= bi)),
-                                _ => None,
-                            }
-                        }
+                        let wide = i32::try_from(a).is_err()
+                            || (!matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr)
+                                && i32::try_from(b).is_err());
+                        crate::ast::integer_binary(op, a, b, wide)
                     }
                     (Literal::Float(a), Literal::Float(b)) => match op {
                         BinaryOp::Add => Some(Literal::Float(a + b)),
                         BinaryOp::Sub => Some(Literal::Float(a - b)),
                         BinaryOp::Mul => Some(Literal::Float(a * b)),
                         BinaryOp::Div if b != 0.0 => Some(Literal::Float(a / b)),
+                        BinaryOp::Mod if b != 0.0 => Some(Literal::Float(a % b)),
                         _ => None,
                     },
                     _ => None,

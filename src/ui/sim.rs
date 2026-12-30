@@ -1,9 +1,11 @@
 //! Interactive Pre-Compilation UI Simulator (with real Synvra AST handler execution!),
 //! Multi-Device Layout Testing, Geometric Bug Detector, and Token-Safe Auto-Fixer (v1.2.0).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, FunctionDef, Literal, LogicalOp, Module, Stmt, UnaryOp};
+use crate::ast::{BinaryOp, Expr, FunctionDef, Literal, LogicalOp, Module, Stmt, Type, UnaryOp};
 use crate::ui::{
     closest_prop, closest_widget, collect_known_ui_targets, compute_layout_for_viewport,
     escape_json, PreviewNode, UiDiagnostic, UiSeverity, KNOWN_UI_PROPS, KNOWN_WIDGETS,
@@ -105,6 +107,8 @@ impl UiSimReport {
 #[allow(dead_code)]
 enum EvalVal {
     Int(i64),
+    Wide(i64),
+    Array(Rc<RefCell<Vec<EvalVal>>>),
     Float(f64),
     Bool(bool),
     Str(String),
@@ -112,26 +116,78 @@ enum EvalVal {
 }
 
 impl EvalVal {
+    fn typed(self, ty: Option<&Type>) -> Self {
+        match (ty, self) {
+            (Some(Type::I64), Self::Int(n) | Self::Wide(n)) => Self::Wide(n),
+            (Some(Type::I32), Self::Int(n) | Self::Wide(n)) => Self::Int(n as i32 as i64),
+            (Some(Type::I32), Self::Float(f)) => Self::Int((f as i32) as i64),
+            (Some(Type::I64), Self::Float(f)) => Self::Wide(f as i64),
+            (Some(Type::F64 | Type::F32), Self::Int(n) | Self::Wide(n)) => Self::Float(n as f64),
+            (Some(Type::Bool), v) => Self::Bool(v.as_bool()),
+            (_, v) => v,
+        }
+    }
+    fn inferred_type(&self) -> Option<Type> {
+        match self {
+            EvalVal::Int(_) => Some(Type::I32),
+            EvalVal::Wide(_) => Some(Type::I64),
+            EvalVal::Float(_) => Some(Type::F64),
+            EvalVal::Bool(_) => Some(Type::Bool),
+            EvalVal::Str(_) => Some(Type::Str),
+            _ => None,
+        }
+    }
     fn as_bool(&self) -> bool {
         match self {
             EvalVal::Bool(b) => *b,
-            EvalVal::Int(n) => *n != 0,
+            EvalVal::Wide(n) | EvalVal::Int(n) => *n != 0,
             EvalVal::Null => false,
             _ => true,
         }
     }
     fn as_f64(&self) -> Option<f64> {
         match self {
-            EvalVal::Int(n) => Some(*n as f64),
+            EvalVal::Wide(n) | EvalVal::Int(n) => Some(*n as f64),
             EvalVal::Float(f) => Some(*f),
             _ => None,
         }
     }
     fn as_i64(&self) -> Option<i64> {
         match self {
-            EvalVal::Int(n) => Some(*n),
+            EvalVal::Wide(n) | EvalVal::Int(n) => Some(*n),
             EvalVal::Float(f) => Some(*f as i64),
             _ => None,
+        }
+    }
+    fn to_print_string(&self) -> String {
+        match self {
+            EvalVal::Str(s) => s.clone(),
+            EvalVal::Int(n) | EvalVal::Wide(n) => n.to_string(),
+            EvalVal::Bool(b) => b.to_string(),
+            EvalVal::Float(f) => format!("{:.15}", f)
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string(),
+            EvalVal::Null => "null".to_string(),
+            EvalVal::Array(a) => format!("[array len={}]", a.borrow().len()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EvalErr {
+    /// Catchable Synvra runtime exception (`throw`, `assert`, div-by-zero, bounds, contracts)
+    Thrown(EvalVal),
+    /// Uncatchable static/interpreter defect (undefined fn/var, bad arity, infinite loop, UI041)
+    Fatal(String),
+}
+
+impl EvalErr {
+    fn into_message(self) -> String {
+        match self {
+            EvalErr::Thrown(EvalVal::Str(s)) => s,
+            EvalErr::Thrown(v) => format!("Handler threw exception: {:?}", v),
+            EvalErr::Fatal(s) => s,
         }
     }
 }
@@ -146,14 +202,16 @@ enum ExecFlow {
 struct HandlerEnv<'a> {
     fns: HashMap<String, &'a FunctionDef>,
     globals: HashMap<String, EvalVal>,
+    global_types: HashMap<String, Type>,
+    stdout: String,
     steps: usize,
     call_depth: usize,
+    init_error: Option<String>,
 }
 
 impl<'a> HandlerEnv<'a> {
     fn new(modules: &'a [Module]) -> Self {
         let mut fns = HashMap::new();
-        let mut globals = HashMap::new();
         for m in modules {
             for f in &m.functions {
                 fns.insert(f.name.clone(), f);
@@ -164,71 +222,153 @@ impl<'a> HandlerEnv<'a> {
                     fns.insert(format!("{}.{}", t.name, meth.name), meth);
                 }
             }
-            for g in &m.globals {
-                if let Expr::Literal(lit) = &g.value {
-                    globals.insert(g.name.clone(), eval_lit(lit));
+        }
+        let mut env = Self {
+            fns,
+            globals: HashMap::new(),
+            global_types: HashMap::new(),
+            stdout: String::new(),
+            steps: 0,
+            call_depth: 0,
+            init_error: None,
+        };
+        let empty_locals = HashMap::new();
+        let empty_types = HashMap::new();
+        for g in modules.iter().flat_map(|m| &m.globals) {
+            match env.eval_expr(&g.value, &empty_locals, &empty_types, &[]) {
+                Ok(v) => {
+                    let typed_v = v.typed(g.var_type.as_ref());
+                    if let Some(ty) = g
+                        .var_type
+                        .clone()
+                        .filter(|t| *t != Type::Inferred)
+                        .or_else(|| typed_v.inferred_type())
+                    {
+                        env.global_types.insert(g.name.clone(), ty);
+                    }
+                    env.globals.insert(g.name.clone(), typed_v);
+                }
+                Err(e) => {
+                    env.init_error = Some(e.into_message());
+                    break;
                 }
             }
         }
-        Self {
-            fns,
-            globals,
-            steps: 0,
-            call_depth: 0,
+        if env.init_error.is_none() {
+            for m in modules {
+                if let Err(e) = env.exec_stmts(&m.init_stmts, &mut HashMap::new(), &mut HashMap::new(), &[]) {
+                    env.init_error = Some(e.into_message());
+                    break;
+                }
+            }
         }
+        env
     }
 
     fn run_handler(&mut self, name: &str) -> Result<(), String> {
-        // Reset step budget per action so 51+ independent clicks never falsely trip infinite-loop budget (Fixes #40!)
-        self.steps = 0;
-        self.call_depth = 0;
-        let _ = self.call_fn(name, &[])?;
-        Ok(())
+        self.run_handler_with_arg(name, None)
     }
 
-    fn call_fn(&mut self, name: &str, args: &[EvalVal]) -> Result<EvalVal, String> {
+    fn run_handler_with_arg(&mut self, name: &str, event_arg: Option<EvalVal>) -> Result<(), String> {
+        // Reset step budget per action so 51+ independent clicks never falsely trip infinite-loop budget (Fixes #40!)
+        if let Some(e) = &self.init_error {
+            return Err(e.clone());
+        }
+        self.steps = 0;
+        self.call_depth = 0;
+
         let Some(&func) = self.fns.get(name) else {
             return Err(format!("Handler/function '{}' is not defined", name));
         };
+        let required_args = func.params.iter().filter(|p| p.default_value.is_none()).count();
+        let args: Vec<EvalVal> = match event_arg {
+            Some(val) if !func.params.is_empty() && required_args <= 1 => {
+                // Validate event payload type against handler's first parameter (Fixes #24 & #25!)
+                let pty = &func.params[0].param_type;
+                let compatible = match (&val, pty) {
+                    (_, Type::Inferred) => true,
+                    (EvalVal::Float(_) | EvalVal::Int(_) | EvalVal::Wide(_),
+                     Type::F64 | Type::F32 | Type::I32 | Type::I64 | Type::I16 | Type::I8 | Type::U8 | Type::U16) => true,
+                    (EvalVal::Str(_), Type::Str) => true,
+                    (EvalVal::Str(_), Type::Custom(s)) if s == "String" || s == "str" => true,
+                    (EvalVal::Bool(_), Type::Bool) => true,
+                    _ => false,
+                };
+                if !compatible {
+                    return Err(format!(
+                        "UI040: Event handler '{}' expects parameter '{}' of type {:?}, incompatible with event payload {:?}",
+                        name, func.params[0].name, pty, val
+                    ));
+                }
+                vec![val.typed(Some(pty))]
+            }
+            _ => vec![],
+        };
+
+        self.call_fn(name, &args).map_err(EvalErr::into_message)?;
+        Ok(())
+    }
+
+    fn call_fn(&mut self, name: &str, args: &[EvalVal]) -> Result<EvalVal, EvalErr> {
+        self.call_depth += 1;
+        let result = self.call_inner(name, args);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn call_inner(&mut self, name: &str, args: &[EvalVal]) -> Result<EvalVal, EvalErr> {
+        let Some(&func) = self.fns.get(name) else {
+            return Err(EvalErr::Fatal(format!("Handler/function '{}' is not defined", name)));
+        };
         if self.call_depth > 64 {
-            return Err(format!("Call depth exceeded in '{}' (possible infinite recursion)", name));
+            return Err(EvalErr::Fatal(format!(
+                "Call depth exceeded in '{}' (possible infinite recursion)",
+                name
+            )));
         }
 
         // Strict arity check (Fixes #36: rejects handler expecting required args called with 0!)
         let required_args = func.params.iter().filter(|p| p.default_value.is_none()).count();
         if args.len() < required_args || args.len() > func.params.len() {
-            return Err(format!(
+            return Err(EvalErr::Fatal(format!(
                 "Wrong argument count for '{}': expected {}..={}, got {}",
                 name,
                 required_args,
                 func.params.len(),
                 args.len()
-            ));
+            )));
         }
 
-        // Fresh isolated local frame per call (Fixes #35 & #37: params bound, locals never leak!)
+        // Fresh isolated local frame + static type map per call (Fixes #16, #23, #35, #37!)
         let mut locals: HashMap<String, EvalVal> = HashMap::new();
+        let mut local_types: HashMap<String, Type> = HashMap::new();
         let empty_old: Vec<(Expr, EvalVal)> = Vec::new();
         for (idx, p) in func.params.iter().enumerate() {
             let val = if let Some(v) = args.get(idx) {
                 v.clone()
             } else if let Some(ref def_expr) = p.default_value {
-                self.eval_expr(def_expr, &locals, &empty_old)?
+                self.eval_expr(def_expr, &locals, &local_types, &empty_old)?
             } else {
                 EvalVal::Null
             };
-            locals.insert(p.name.clone(), val);
+            let typed_v = val.typed(Some(&p.param_type));
+            if p.param_type != Type::Inferred {
+                local_types.insert(p.name.clone(), p.param_type.clone());
+            } else if let Some(inf) = typed_v.inferred_type() {
+                local_types.insert(p.name.clone(), inf);
+            }
+            locals.insert(p.name.clone(), typed_v);
         }
 
         // Check `pre` preconditions on EVERY call (top-level AND nested — Fixes #36!)
         for pre in &func.preconditions {
-            let v = self.eval_expr(&pre.cond, &locals, &empty_old)?;
+            let v = self.eval_expr(&pre.cond, &locals, &local_types, &empty_old)?;
             if !v.as_bool() {
-                return Err(format!(
+                return Err(EvalErr::Thrown(EvalVal::Str(format!(
                     "Precondition failed in '{}': {}",
                     name,
                     pre.message.as_deref().unwrap_or("false")
-                ));
+                ))));
             }
         }
 
@@ -239,15 +379,13 @@ impl<'a> HandlerEnv<'a> {
             collect_old_exprs(&post.cond, &mut needed);
             for oe in needed {
                 if !old_vals.iter().any(|(e, _)| e == &oe) {
-                    let val = self.eval_expr(&oe, &locals, &empty_old)?;
+                    let val = self.eval_expr(&oe, &locals, &local_types, &empty_old)?;
                     old_vals.push((oe, val));
                 }
             }
         }
 
-        self.call_depth += 1;
-        let flow_res = self.exec_stmts(&func.body, &mut locals, &old_vals);
-        self.call_depth -= 1;
+        let flow_res = self.exec_stmts(&func.body, &mut locals, &mut local_types, &old_vals);
 
         let ret_val = match flow_res? {
             ExecFlow::Return(v) => v,
@@ -257,225 +395,430 @@ impl<'a> HandlerEnv<'a> {
         // Check `post` postconditions BEFORE returning (Fixes #36!)
         for post in &func.postconditions {
             let mut post_locals = locals.clone();
+            let mut post_types = local_types.clone();
             if let Some(ref ret_bind) = post.ret_binding {
-                post_locals.insert(ret_bind.clone(), ret_val.clone());
+                let rv = ret_val.clone().typed(Some(&func.return_type));
+                if func.return_type != Type::Inferred {
+                    post_types.insert(ret_bind.clone(), func.return_type.clone());
+                }
+                post_locals.insert(ret_bind.clone(), rv);
             }
-            let ok = self.eval_expr(&post.cond, &post_locals, &old_vals)?.as_bool();
+            let ok = self
+                .eval_expr(&post.cond, &post_locals, &post_types, &old_vals)?
+                .as_bool();
             if !ok {
-                return Err(format!(
+                return Err(EvalErr::Thrown(EvalVal::Str(format!(
                     "Postcondition failed in '{}': {}",
                     name,
                     post.message.as_deref().unwrap_or("false")
-                ));
+                ))));
             }
         }
 
-        Ok(ret_val)
+        Ok(ret_val.typed(Some(&func.return_type)))
     }
 
     fn exec_stmts(
         &mut self,
         stmts: &[Stmt],
         locals: &mut HashMap<String, EvalVal>,
+        local_types: &mut HashMap<String, Type>,
         old_vals: &[(Expr, EvalVal)],
-    ) -> Result<ExecFlow, String> {
-        for s in stmts {
-            self.steps += 1;
-            if self.steps > 5000 {
-                return Err("Handler exceeded simulation step budget (possible infinite loop)".to_string());
-            }
-            match s {
-                Stmt::Assign { target, explicit_type, value } => {
-                    let v = self.eval_expr(value, locals, old_vals)?;
-                    if !locals.contains_key(target) && explicit_type.is_none() && self.globals.contains_key(target) {
-                        self.globals.insert(target.clone(), v);
-                    } else {
-                        locals.insert(target.clone(), v);
-                    }
+    ) -> Result<ExecFlow, EvalErr> {
+        let mut cleanups = Vec::new();
+        let mut result = (|| {
+            for s in stmts {
+                if let Stmt::Defer(inner) | Stmt::ErrDefer(inner) = s {
+                    cleanups.push((matches!(s, Stmt::ErrDefer(_)), inner.as_ref()));
+                    continue;
                 }
-                Stmt::Expr(e) => {
-                    let _ = self.eval_expr(e, locals, old_vals)?;
+                self.steps += 1;
+                if self.steps > 50000 {
+                    return Err(EvalErr::Fatal(
+                        "Handler exceeded simulation step budget (possible infinite loop)".to_string(),
+                    ));
                 }
-                Stmt::ContractAssert { cond, message } => {
-                    let v = self.eval_expr(cond, locals, old_vals)?;
-                    if !v.as_bool() {
-                        return Err(format!(
-                            "Assertion failed: {}",
-                            message.as_deref().unwrap_or("assert condition was false")
-                        ));
-                    }
-                }
-                Stmt::Throw(e) => {
-                    let v = self.eval_expr(e, locals, old_vals)?;
-                    return Err(format!("Handler threw exception: {:?}", v));
-                }
-                Stmt::Return(opt) => {
-                    let v = match opt {
-                        Some(e) => self.eval_expr(e, locals, old_vals)?,
-                        None => EvalVal::Null,
-                    };
-                    return Ok(ExecFlow::Return(v));
-                }
-                Stmt::Break => return Ok(ExecFlow::Break),
-                Stmt::Continue => return Ok(ExecFlow::Continue),
-                Stmt::If { cond, then_branch, else_branch } => {
-                    if self.eval_expr(cond, locals, old_vals)?.as_bool() {
-                        match self.exec_stmts(then_branch, locals, old_vals)? {
-                            ExecFlow::Next => {}
-                            other => return Ok(other),
-                        }
-                    } else if let Some(eb) = else_branch {
-                        match self.exec_stmts(eb, locals, old_vals)? {
-                            ExecFlow::Next => {}
-                            other => return Ok(other),
-                        }
-                    }
-                }
-                Stmt::Guard { cond, else_branch } => {
-                    if !self.eval_expr(cond, locals, old_vals)?.as_bool() {
-                        match self.exec_stmts(else_branch, locals, old_vals)? {
-                            ExecFlow::Next => {}
-                            other => return Ok(other),
-                        }
-                    }
-                }
-                Stmt::While { cond, body } => {
-                    // Real `while` loop execution with step guard (Fixes #31!)
-                    while self.eval_expr(cond, locals, old_vals)?.as_bool() {
-                        self.steps += 1;
-                        if self.steps > 5000 {
-                            return Err("Handler exceeded simulation step budget (possible infinite loop)".to_string());
-                        }
-                        match self.exec_stmts(body, locals, old_vals)? {
-                            ExecFlow::Next | ExecFlow::Continue => {}
-                            ExecFlow::Break => break,
-                            ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                        }
-                    }
-                }
-                Stmt::For { var, start, end, body } => {
-                    // Real `for` loop execution (Fixes #31!)
-                    let s_val = self.eval_expr(start, locals, old_vals)?.as_i64().unwrap_or(0);
-                    let e_val = self.eval_expr(end, locals, old_vals)?.as_i64().unwrap_or(0);
-                    let prev_var = locals.get(var).cloned();
-                    for i in s_val..e_val {
-                        self.steps += 1;
-                        if self.steps > 5000 {
-                            return Err("Handler exceeded simulation step budget (possible infinite loop)".to_string());
-                        }
-                        locals.insert(var.clone(), EvalVal::Int(i));
-                        match self.exec_stmts(body, locals, old_vals)? {
-                            ExecFlow::Next | ExecFlow::Continue => {}
-                            ExecFlow::Break => break,
-                            ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                        }
-                    }
-                    if let Some(pv) = prev_var {
-                        locals.insert(var.clone(), pv);
-                    } else {
-                        locals.remove(var);
-                    }
-                }
-                Stmt::TryCatch { try_body, catch_var, catch_body, .. } => {
-                    // Propagate Return/Break/Continue cleanly out of try/catch (Fixes #41!)
-                    match self.exec_stmts(try_body, locals, old_vals) {
-                        Ok(ExecFlow::Next) => {}
-                        Ok(other) => return Ok(other),
-                        Err(err_msg) => {
-                            let prev_cv = catch_var.as_ref().and_then(|cv| locals.get(cv).cloned());
-                            if let Some(cv) = catch_var {
-                                locals.insert(cv.clone(), EvalVal::Str(err_msg));
+                match s {
+                    Stmt::Assign {
+                        target,
+                        explicit_type,
+                        value,
+                    } => {
+                        let raw_v = self.eval_expr(value, locals, local_types, old_vals)?;
+                        let is_global_reassign = !locals.contains_key(target)
+                            && explicit_type.is_none()
+                            && self.globals.contains_key(target);
+                        if is_global_reassign {
+                            let target_ty = self.global_types.get(target).cloned();
+                            let v = raw_v.typed(target_ty.as_ref());
+                            self.globals.insert(target.clone(), v);
+                        } else {
+                            // Preserve previously declared static type (e.g. `i64` or `i32`) across reassignments (Fixes #16 & #23!)
+                            let eff_ty = explicit_type
+                                .as_ref()
+                                .filter(|t| **t != Type::Inferred)
+                                .cloned()
+                                .or_else(|| local_types.get(target).cloned());
+                            let v = raw_v.typed(eff_ty.as_ref());
+                            if let Some(ty) = eff_ty.or_else(|| v.inferred_type()) {
+                                local_types.insert(target.clone(), ty);
                             }
-                            let c_res = self.exec_stmts(catch_body, locals, old_vals)?;
-                            if let Some(cv) = catch_var {
-                                if let Some(pv) = prev_cv {
-                                    locals.insert(cv.clone(), pv);
-                                } else {
-                                    locals.remove(cv);
-                                }
+                            locals.insert(target.clone(), v);
+                        }
+                    }
+                    Stmt::ArrayAssign { array, index, value } => {
+                        let arr_val = self.eval_expr(array, locals, local_types, old_vals)?;
+                        let i = self
+                            .eval_expr(index, locals, local_types, old_vals)?
+                            .as_i64()
+                            .ok_or_else(|| EvalErr::Fatal("Expected integer array index".into()))?;
+                        let v = self.eval_expr(value, locals, local_types, old_vals)?;
+                        let EvalVal::Array(items) = arr_val else {
+                            return Err(EvalErr::Fatal("Expected array for indexed assignment".into()));
+                        };
+                        let mut borrow = items.borrow_mut();
+                        if i < 0 || (i as usize) >= borrow.len() {
+                            return Err(EvalErr::Thrown(EvalVal::Str(format!(
+                                "Array index {} out of bounds (len={})",
+                                i,
+                                borrow.len()
+                            ))));
+                        }
+                        borrow[i as usize] = v;
+                    }
+                    Stmt::Expr(e) => {
+                        let _ = self.eval_expr(e, locals, local_types, old_vals)?;
+                    }
+                    Stmt::ContractAssert { cond, message } => {
+                        let v = self.eval_expr(cond, locals, local_types, old_vals)?;
+                        if !v.as_bool() {
+                            return Err(EvalErr::Thrown(EvalVal::Str(format!(
+                                "Assertion failed: {}",
+                                message.as_deref().unwrap_or("assert condition was false")
+                            ))));
+                        }
+                    }
+                    Stmt::Throw(e) => {
+                        // Propagate the EXACT thrown EvalVal (e.g. `"test"`) so `catch e` sees `"test"` (Fixes #22!)
+                        let v = self.eval_expr(e, locals, local_types, old_vals)?;
+                        return Err(EvalErr::Thrown(v));
+                    }
+                    Stmt::Return(opt) => {
+                        let v = match opt {
+                            Some(e) => self.eval_expr(e, locals, local_types, old_vals)?,
+                            None => EvalVal::Null,
+                        };
+                        return Ok(ExecFlow::Return(v));
+                    }
+                    Stmt::Break => return Ok(ExecFlow::Break),
+                    Stmt::Continue => return Ok(ExecFlow::Continue),
+                    Stmt::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    } => {
+                        if self.eval_expr(cond, locals, local_types, old_vals)?.as_bool() {
+                            match self.exec_stmts(then_branch, locals, local_types, old_vals)? {
+                                ExecFlow::Next => {}
+                                other => return Ok(other),
                             }
-                            match c_res {
+                        } else if let Some(eb) = else_branch {
+                            match self.exec_stmts(eb, locals, local_types, old_vals)? {
                                 ExecFlow::Next => {}
                                 other => return Ok(other),
                             }
                         }
                     }
-                }
-                Stmt::Block(b) | Stmt::Arena { body: b, .. } | Stmt::Lock { body: b, .. } => {
-                    match self.exec_stmts(b, locals, old_vals)? {
-                        ExecFlow::Next => {}
-                        other => return Ok(other),
+                    Stmt::Guard { cond, else_branch } => {
+                        if !self.eval_expr(cond, locals, local_types, old_vals)?.as_bool() {
+                            match self.exec_stmts(else_branch, locals, local_types, old_vals)? {
+                                ExecFlow::Next => {}
+                                other => return Ok(other),
+                            }
+                        }
                     }
+                    Stmt::While { cond, body } => {
+                        // Real `while` loop execution with step guard (Fixes #31!)
+                        while self.eval_expr(cond, locals, local_types, old_vals)?.as_bool() {
+                            self.steps += 1;
+                            if self.steps > 50000 {
+                                return Err(EvalErr::Fatal(
+                                    "Handler exceeded simulation step budget (possible infinite loop)".to_string(),
+                                ));
+                            }
+                            match self.exec_stmts(body, locals, local_types, old_vals)? {
+                                ExecFlow::Next | ExecFlow::Continue => {}
+                                ExecFlow::Break => break,
+                                ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
+                            }
+                        }
+                    }
+                    Stmt::For { var, start, end, body } => {
+                        // Real `for` loop execution (Fixes #31!)
+                        let s_val = self
+                            .eval_expr(start, locals, local_types, old_vals)?
+                            .as_i64()
+                            .unwrap_or(0);
+                        let e_val = self
+                            .eval_expr(end, locals, local_types, old_vals)?
+                            .as_i64()
+                            .unwrap_or(0);
+                        let prev_var = locals.get(var).cloned();
+                        let prev_ty = local_types.get(var).cloned();
+                        local_types.insert(var.clone(), Type::I32);
+                        for i in s_val..e_val {
+                            self.steps += 1;
+                            if self.steps > 50000 {
+                                return Err(EvalErr::Fatal(
+                                    "Handler exceeded simulation step budget (possible infinite loop)".to_string(),
+                                ));
+                            }
+                            locals.insert(var.clone(), EvalVal::Int(i as i32 as i64));
+                            match self.exec_stmts(body, locals, local_types, old_vals)? {
+                                ExecFlow::Next | ExecFlow::Continue => {}
+                                ExecFlow::Break => break,
+                                ExecFlow::Return(v) => {
+                                    if let Some(pv) = prev_var {
+                                        locals.insert(var.clone(), pv);
+                                    } else {
+                                        locals.remove(var);
+                                    }
+                                    if let Some(pt) = prev_ty {
+                                        local_types.insert(var.clone(), pt);
+                                    } else {
+                                        local_types.remove(var);
+                                    }
+                                    return Ok(ExecFlow::Return(v));
+                                }
+                            }
+                        }
+                        if let Some(pv) = prev_var {
+                            locals.insert(var.clone(), pv);
+                        } else {
+                            locals.remove(var);
+                        }
+                        if let Some(pt) = prev_ty {
+                            local_types.insert(var.clone(), pt);
+                        } else {
+                            local_types.remove(var);
+                        }
+                    }
+                    Stmt::TryCatch {
+                        try_body,
+                        catch_var,
+                        catch_body,
+                        ..
+                    } => {
+                        // Catch ONLY Synvra runtime `EvalErr::Thrown`; NEVER swallow fatal errors like `missing_fn()` (Fixes #17 & #22!)
+                        match self.exec_stmts(try_body, locals, local_types, old_vals) {
+                            Ok(ExecFlow::Next) => {}
+                            Ok(other) => return Ok(other),
+                            Err(fatal @ EvalErr::Fatal(_)) => return Err(fatal),
+                            Err(EvalErr::Thrown(thrown_val)) => {
+                                let prev_cv = catch_var.as_ref().and_then(|cv| locals.get(cv).cloned());
+                                let prev_ct = catch_var.as_ref().and_then(|cv| local_types.get(cv).cloned());
+                                if let Some(cv) = catch_var {
+                                    if let Some(inf) = thrown_val.inferred_type() {
+                                        local_types.insert(cv.clone(), inf);
+                                    }
+                                    locals.insert(cv.clone(), thrown_val);
+                                }
+                                let c_res = self.exec_stmts(catch_body, locals, local_types, old_vals);
+                                if let Some(cv) = catch_var {
+                                    if let Some(pv) = prev_cv {
+                                        locals.insert(cv.clone(), pv);
+                                    } else {
+                                        locals.remove(cv);
+                                    }
+                                    if let Some(pt) = prev_ct {
+                                        local_types.insert(cv.clone(), pt);
+                                    } else {
+                                        local_types.remove(cv);
+                                    }
+                                }
+                                match c_res? {
+                                    ExecFlow::Next => {}
+                                    other => return Ok(other),
+                                }
+                            }
+                        }
+                    }
+                    Stmt::Block(b) | Stmt::Arena { body: b, .. } | Stmt::Lock { body: b, .. } => {
+                        match self.exec_stmts(b, locals, local_types, old_vals)? {
+                            ExecFlow::Next => {}
+                            other => return Ok(other),
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            Ok(ExecFlow::Next)
+        })();
+        for (error_only, stmt) in cleanups.into_iter().rev() {
+            if !error_only || result.is_err() {
+                if let Err(e) = self.exec_stmts(std::slice::from_ref(stmt), locals, local_types, old_vals) {
+                    result = Err(e)
+                }
             }
         }
-        Ok(ExecFlow::Next)
+        result
+    }
+
+    fn alloc_typed_array(elem_type: &Type, n: i64) -> Result<EvalVal, EvalErr> {
+        if n < 0 || n > 1_000_000 {
+            return Err(EvalErr::Thrown(EvalVal::Str(format!(
+                "Invalid array allocation size {}",
+                n
+            ))));
+        }
+        let default_v = match elem_type {
+            Type::I64 => EvalVal::Wide(0),
+            Type::F32 | Type::F64 => EvalVal::Float(0.0),
+            Type::Bool => EvalVal::Bool(false),
+            Type::Str | Type::Class(_) | Type::Custom(_) => EvalVal::Null,
+            _ => EvalVal::Int(0),
+        };
+        Ok(EvalVal::Array(Rc::new(RefCell::new(vec![default_v; n as usize]))))
     }
 
     fn eval_expr(
         &mut self,
         expr: &Expr,
         locals: &HashMap<String, EvalVal>,
+        local_types: &HashMap<String, Type>,
         old_vals: &[(Expr, EvalVal)],
-    ) -> Result<EvalVal, String> {
+    ) -> Result<EvalVal, EvalErr> {
         match expr {
             Expr::Literal(l) => Ok(eval_lit(l)),
+            Expr::ArrayLit(items) => {
+                let vals = items
+                    .iter()
+                    .map(|e| self.eval_expr(e, locals, local_types, old_vals))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(EvalVal::Array(Rc::new(RefCell::new(vals))))
+            }
+            Expr::NewArray { elem_type, size } => {
+                let n = self
+                    .eval_expr(size, locals, local_types, old_vals)?
+                    .as_i64()
+                    .ok_or_else(|| EvalErr::Fatal("Expected integer array size".into()))?;
+                Self::alloc_typed_array(elem_type, n)
+            }
+            Expr::ArrayAccess { array, index } => {
+                let EvalVal::Array(arr) = self.eval_expr(array, locals, local_types, old_vals)? else {
+                    return Err(EvalErr::Fatal("Expected array".into()));
+                };
+                let i = self
+                    .eval_expr(index, locals, local_types, old_vals)?
+                    .as_i64()
+                    .ok_or_else(|| EvalErr::Fatal("Expected index".into()))?;
+                let borrow = arr.borrow();
+                if i < 0 || (i as usize) >= borrow.len() {
+                    return Err(EvalErr::Thrown(EvalVal::Str(format!(
+                        "Index {} out of bounds (len={})",
+                        i,
+                        borrow.len()
+                    ))));
+                }
+                Ok(borrow[i as usize].clone())
+            }
+            Expr::NullCoalesce { left, right } => {
+                // Single-evaluation short-circuiting `??` (Fixes #21!)
+                let l = self.eval_expr(left, locals, local_types, old_vals)?;
+                if matches!(l, EvalVal::Null) {
+                    self.eval_expr(right, locals, local_types, old_vals)
+                } else {
+                    Ok(l)
+                }
+            }
+            Expr::Cast { expr: inner, target } => {
+                let v = self.eval_expr(inner, locals, local_types, old_vals)?;
+                Ok(v.typed(Some(target)))
+            }
+            Expr::StringInterp(parts) => {
+                let mut text = String::new();
+                for p in parts {
+                    match p {
+                        crate::ast::StringPart::Literal(t) => text.push_str(t),
+                        crate::ast::StringPart::Expr(e) => {
+                            let val = self.eval_expr(e, locals, local_types, old_vals)?;
+                            if matches!(val, EvalVal::Array(_)) {
+                                return Err(EvalErr::Fatal("Array interpolation unsupported".into()));
+                            }
+                            text.push_str(&val.to_print_string());
+                        }
+                    }
+                }
+                Ok(EvalVal::Str(text))
+            }
             Expr::Ident(n) => {
-                // Unknown identifiers MUST fail instead of silently returning 0 (Fixes #34!)
+                // Unknown identifiers MUST fail fatally instead of silently returning 0 (Fixes #34!)
                 if let Some(v) = locals.get(n).or_else(|| self.globals.get(n)) {
                     Ok(v.clone())
                 } else {
-                    Err(format!("Undefined variable '{}' in UI handler", n))
+                    Err(EvalErr::Fatal(format!("Undefined variable '{}' in UI handler", n)))
                 }
             }
             Expr::Old(inner) => {
                 if let Some((_, v)) = old_vals.iter().find(|(e, _)| e == inner.as_ref()) {
                     return Ok(v.clone());
                 }
-                self.eval_expr(inner, locals, old_vals)
+                self.eval_expr(inner, locals, local_types, old_vals)
             }
             Expr::Unary { op, expr } => {
-                let v = self.eval_expr(expr, locals, old_vals)?;
+                let v = self.eval_expr(expr, locals, local_types, old_vals)?;
                 match op {
                     UnaryOp::Not => Ok(EvalVal::Bool(!v.as_bool())),
                     UnaryOp::Neg => match v {
-                        EvalVal::Int(n) => Ok(EvalVal::Int(n.wrapping_neg())),
+                        EvalVal::Int(n) => Ok(EvalVal::Int((n as i32).wrapping_neg() as i64)),
+                        EvalVal::Wide(n) => Ok(EvalVal::Wide(n.wrapping_neg())),
                         EvalVal::Float(f) => Ok(EvalVal::Float(-f)),
-                        other => Err(format!("Cannot negate {:?}", other)),
+                        other => Err(EvalErr::Fatal(format!("Cannot negate {:?}", other))),
                     },
                 }
             }
             Expr::Logical { op, left, right } => {
-                let l = self.eval_expr(left, locals, old_vals)?.as_bool();
+                let l = self.eval_expr(left, locals, local_types, old_vals)?.as_bool();
                 match op {
-                    LogicalOp::And => Ok(EvalVal::Bool(l && self.eval_expr(right, locals, old_vals)?.as_bool())),
-                    LogicalOp::Or => Ok(EvalVal::Bool(l || self.eval_expr(right, locals, old_vals)?.as_bool())),
+                    LogicalOp::And => Ok(EvalVal::Bool(
+                        l && self.eval_expr(right, locals, local_types, old_vals)?.as_bool(),
+                    )),
+                    LogicalOp::Or => Ok(EvalVal::Bool(
+                        l || self.eval_expr(right, locals, local_types, old_vals)?.as_bool(),
+                    )),
                 }
             }
             Expr::Ternary { cond, then_expr, else_expr } => {
-                if self.eval_expr(cond, locals, old_vals)?.as_bool() {
-                    self.eval_expr(then_expr, locals, old_vals)
+                if self.eval_expr(cond, locals, local_types, old_vals)?.as_bool() {
+                    self.eval_expr(then_expr, locals, local_types, old_vals)
                 } else {
-                    self.eval_expr(else_expr, locals, old_vals)
+                    self.eval_expr(else_expr, locals, local_types, old_vals)
                 }
             }
             Expr::Binary { op, left, right } => {
-                let l = self.eval_expr(left, locals, old_vals)?;
-                let r = self.eval_expr(right, locals, old_vals)?;
-                // Full typed operator semantics (Fixes #33: Bool==Bool, Str==Str, 3.0/2.0, 5%2!)
+                let l = self.eval_expr(left, locals, local_types, old_vals)?;
+                let r = self.eval_expr(right, locals, local_types, old_vals)?;
+                let wide = matches!(l, EvalVal::Wide(_))
+                    || (!matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr) && matches!(r, EvalVal::Wide(_)));
+                // Full typed operator semantics with exact IEEE-754 float `==`/`!=` (Fixes #18 & #33!)
                 match (l, r) {
                     (EvalVal::Bool(a), EvalVal::Bool(b)) => match op {
                         BinaryOp::Eq => Ok(EvalVal::Bool(a == b)),
                         BinaryOp::Ne => Ok(EvalVal::Bool(a != b)),
-                        _ => Err(format!("Unsupported bool operator {:?}", op)),
+                        _ => Err(EvalErr::Fatal(format!("Unsupported bool operator {:?}", op))),
                     },
                     (EvalVal::Str(a), EvalVal::Str(b)) => match op {
                         BinaryOp::Eq => Ok(EvalVal::Bool(a == b)),
                         BinaryOp::Ne => Ok(EvalVal::Bool(a != b)),
                         BinaryOp::Add => Ok(EvalVal::Str(format!("{}{}", a, b))),
-                        _ => Err(format!("Unsupported string operator {:?}", op)),
+                        _ => Err(EvalErr::Fatal(format!("Unsupported string operator {:?}", op))),
                     },
+                    (EvalVal::Str(a), b) if *op == BinaryOp::Add => {
+                        Ok(EvalVal::Str(format!("{}{}", a, b.to_print_string())))
+                    }
+                    (a, EvalVal::Str(b)) if *op == BinaryOp::Add => {
+                        Ok(EvalVal::Str(format!("{}{}", a.to_print_string(), b)))
+                    }
                     (EvalVal::Null, EvalVal::Null) => match op {
                         BinaryOp::Eq => Ok(EvalVal::Bool(true)),
                         BinaryOp::Ne => Ok(EvalVal::Bool(false)),
@@ -484,39 +827,19 @@ impl<'a> HandlerEnv<'a> {
                     (EvalVal::Null, _) | (_, EvalVal::Null) => match op {
                         BinaryOp::Eq => Ok(EvalVal::Bool(false)),
                         BinaryOp::Ne => Ok(EvalVal::Bool(true)),
-                        _ => Err("Null operand in arithmetic/comparison".to_string()),
+                        _ => Err(EvalErr::Thrown(EvalVal::Str(
+                            "Null operand in arithmetic/comparison".to_string(),
+                        ))),
                     },
-                    (EvalVal::Int(a), EvalVal::Int(b)) => match op {
-                        BinaryOp::Add => Ok(EvalVal::Int(a.wrapping_add(b))),
-                        BinaryOp::Sub => Ok(EvalVal::Int(a.wrapping_sub(b))),
-                        BinaryOp::Mul => Ok(EvalVal::Int(a.wrapping_mul(b))),
-                        BinaryOp::Div => {
-                            if b == 0 {
-                                Err("Division by zero in UI handler".to_string())
-                            } else {
-                                Ok(EvalVal::Int(a.wrapping_div(b)))
-                            }
+                    (EvalVal::Int(a) | EvalVal::Wide(a), EvalVal::Int(b) | EvalVal::Wide(b)) => {
+                        match crate::ast::integer_binary(op, a, b, wide) {
+                            Some(Literal::Int(v)) if wide => Ok(EvalVal::Wide(v)),
+                            Some(value) => Ok(eval_lit(&value)),
+                            None => Err(EvalErr::Thrown(EvalVal::Str(
+                                "Division by zero in UI handler".into(),
+                            ))),
                         }
-                        BinaryOp::Mod => {
-                            if b == 0 {
-                                Err("Modulo by zero in UI handler".to_string())
-                            } else {
-                                Ok(EvalVal::Int(a.wrapping_rem(b)))
-                            }
-                        }
-                        BinaryOp::And => Ok(EvalVal::Int(a & b)),
-                        BinaryOp::Or => Ok(EvalVal::Int(a | b)),
-                        BinaryOp::Xor => Ok(EvalVal::Int(a ^ b)),
-                        BinaryOp::Shl => Ok(EvalVal::Int(a.wrapping_shl(b as u32))),
-                        BinaryOp::Shr => Ok(EvalVal::Int(a.wrapping_shr(b as u32))),
-                        BinaryOp::Ushr => Ok(EvalVal::Int(((a as u32).wrapping_shr((b as u32) & 31)) as i32 as i64)),
-                        BinaryOp::Eq => Ok(EvalVal::Bool(a == b)),
-                        BinaryOp::Ne => Ok(EvalVal::Bool(a != b)),
-                        BinaryOp::Lt => Ok(EvalVal::Bool(a < b)),
-                        BinaryOp::Le => Ok(EvalVal::Bool(a <= b)),
-                        BinaryOp::Gt => Ok(EvalVal::Bool(a > b)),
-                        BinaryOp::Ge => Ok(EvalVal::Bool(a >= b)),
-                    },
+                    }
                     (a, b) => {
                         if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
                             match op {
@@ -525,31 +848,39 @@ impl<'a> HandlerEnv<'a> {
                                 BinaryOp::Mul => Ok(EvalVal::Float(fa * fb)),
                                 BinaryOp::Div => {
                                     if fb == 0.0 {
-                                        Err("Float division by zero in UI handler".to_string())
+                                        Err(EvalErr::Thrown(EvalVal::Str(
+                                            "Float division by zero in UI handler".to_string(),
+                                        )))
                                     } else {
                                         Ok(EvalVal::Float(fa / fb))
                                     }
                                 }
                                 BinaryOp::Mod => {
                                     if fb == 0.0 {
-                                        Err("Float modulo by zero in UI handler".to_string())
+                                        Err(EvalErr::Thrown(EvalVal::Str(
+                                            "Float modulo by zero in UI handler".to_string(),
+                                        )))
                                     } else {
                                         Ok(EvalVal::Float(fa % fb))
                                     }
                                 }
-                                BinaryOp::Eq => Ok(EvalVal::Bool((fa - fb).abs() < 1e-12)),
-                                BinaryOp::Ne => Ok(EvalVal::Bool((fa - fb).abs() >= 1e-12)),
+                                // Exact IEEE-754 float comparison matching Native AOT & DEX (Fixes #18!)
+                                BinaryOp::Eq => Ok(EvalVal::Bool(fa == fb)),
+                                BinaryOp::Ne => Ok(EvalVal::Bool(fa != fb)),
                                 BinaryOp::Lt => Ok(EvalVal::Bool(fa < fb)),
                                 BinaryOp::Le => Ok(EvalVal::Bool(fa <= fb)),
                                 BinaryOp::Gt => Ok(EvalVal::Bool(fa > fb)),
                                 BinaryOp::Ge => Ok(EvalVal::Bool(fa >= fb)),
-                                _ => Err(format!("Unsupported float operator {:?}", op)),
+                                _ => Err(EvalErr::Fatal(format!("Unsupported float operator {:?}", op))),
                             }
                         } else {
                             match op {
                                 BinaryOp::Eq => Ok(EvalVal::Bool(false)),
                                 BinaryOp::Ne => Ok(EvalVal::Bool(true)),
-                                _ => Err(format!("Incompatible operands {:?} {:?} {:?}", a, op, b)),
+                                _ => Err(EvalErr::Fatal(format!(
+                                    "Incompatible operands {:?} {:?} {:?}",
+                                    a, op, b
+                                ))),
                             }
                         }
                     }
@@ -558,17 +889,46 @@ impl<'a> HandlerEnv<'a> {
             Expr::Call { callee, args } => {
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a, locals, old_vals)?);
+                    eval_args.push(self.eval_expr(a, locals, local_types, old_vals)?);
                 }
                 if let Expr::Ident(n) = callee.as_ref() {
                     if n == "print" {
+                        if let Some(first) = eval_args.first() {
+                            self.stdout.push_str(&first.to_print_string());
+                            self.stdout.push('\n');
+                        }
                         return Ok(EvalVal::Null);
+                    }
+                    // Built-in array constructors matching Native AOT & DEX (Fixes #20!)
+                    if eval_args.len() == 1 {
+                        let array_elem = match n.as_str() {
+                            "newIntArray" => Some(Type::I32),
+                            "newLongArray" => Some(Type::I64),
+                            "newFloatArray" => Some(Type::F32),
+                            "newDoubleArray" => Some(Type::F64),
+                            "newByteArray" => Some(Type::I8),
+                            "newObjectArray" | "newStringArray" => Some(Type::Str),
+                            _ => None,
+                        };
+                        if let Some(et) = array_elem {
+                            let sz = eval_args[0]
+                                .as_i64()
+                                .ok_or_else(|| EvalErr::Fatal(format!("{} expects integer size", n)))?;
+                            return Self::alloc_typed_array(&et, sz);
+                        }
                     }
                     if self.fns.contains_key(n) {
                         return self.call_fn(n, &eval_args);
                     }
                 }
                 if let Expr::MemberAccess { object, member } = callee.as_ref() {
+                    if member == "length" && args.is_empty() {
+                        return match self.eval_expr(object, locals, local_types, old_vals)? {
+                            EvalVal::Array(a) => Ok(EvalVal::Int(a.borrow().len() as i64)),
+                            EvalVal::Str(t) => Ok(EvalVal::Int(t.encode_utf16().count() as i64)),
+                            _ => Err(EvalErr::Fatal("length requires array or string".into())),
+                        };
+                    }
                     if let Expr::Ident(obj) = object.as_ref() {
                         if obj == "Sys" {
                             return match member.as_str() {
@@ -580,7 +940,7 @@ impl<'a> HandlerEnv<'a> {
                                 "nowMs" => Ok(EvalVal::Int(1_700_000_000_000)),
                                 "nanoTime" => Ok(EvalVal::Int(1_700_000_000_000_000)),
                                 "env" | "prop" => Ok(EvalVal::Str(String::new())),
-                                _ => Ok(EvalVal::Null),
+                                _ => Err(EvalErr::Fatal(format!("Unknown Sys function {member}"))),
                             };
                         }
                         let qual = format!("{}.{}", obj, member);
@@ -589,13 +949,26 @@ impl<'a> HandlerEnv<'a> {
                         }
                     }
                 }
-                Ok(EvalVal::Null)
+                Err(EvalErr::Fatal(format!("Unknown function {callee:?}")))
             }
             Expr::Comptime(inner) | Expr::Borrow { expr: inner, .. } | Expr::Deref(inner) => {
-                self.eval_expr(inner, locals, old_vals)
+                self.eval_expr(inner, locals, local_types, old_vals)
             }
-            _ => Ok(EvalVal::Null),
+            _ => Err(EvalErr::Fatal(format!(
+                "UI041: Unsupported UI expression {:?}",
+                expr
+            ))),
         }
+    }
+}
+
+/// Runs a compiled test/function inside the AST/UI Simulator for differential testing
+/// against Native AOT & DEX (`synvra test --differential-ui`).
+pub fn run_differential_function(modules: &[Module], fn_name: &str) -> (bool, String, Option<String>) {
+    let mut env = HandlerEnv::new(modules);
+    match env.run_handler(fn_name) {
+        Ok(()) => (true, env.stdout, None),
+        Err(e) => (false, env.stdout, Some(e)),
     }
 }
 
@@ -618,6 +991,7 @@ fn collect_old_exprs(expr: &Expr, out: &mut Vec<Expr>) {
 
 fn eval_lit(lit: &Literal) -> EvalVal {
     match lit {
+        Literal::Int(v) if i32::try_from(*v).is_err() => EvalVal::Wide(*v),
         Literal::Int(v) => EvalVal::Int(*v),
         Literal::Float(v) => EvalVal::Float(*v),
         Literal::Bool(b) => EvalVal::Bool(*b),
@@ -809,7 +1183,7 @@ fn run_ui_simulation_inner(
         for (panel, id, entry) in &ordered_interactive {
             if entry.node.visible && entry.node.enabled {
                 if let Some(act) = build_auto_action(panel, id, entry.node) {
-                    pool.push(act);
+                    pool.push((act, id, entry.node));
                 }
             }
         }
@@ -821,7 +1195,43 @@ fn run_ui_simulation_inner(
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
                 let idx = (rng as usize) % pool.len();
-                seq.push(pool[idx].clone());
+                let (action, id, node) = &pool[idx];
+                let mut action = action.clone();
+                let draw = rng >> 16;
+                if node.widget == "slider" {
+                    let number = |key, default| {
+                        prop_of(node, key)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(default)
+                    };
+                    let (lo, hi, step) = (number("min", 0.), number("max", 100.), number("step", 1.));
+                    // Epsilon-adjusted floor guarantees inclusive reach of fractional `max` (e.g. 0..0.3 step 0.1 — Fixes #26!)
+                    let count = (((hi - lo) / step) + 1e-9).floor();
+                    if count.is_finite() && count >= 0. && step > 0. {
+                        let n_steps = count as u64;
+                        let k = match draw % 5 {
+                            0 => 0,
+                            1 => n_steps,
+                            _ => draw % (n_steps + 1),
+                        };
+                        let val = if k == n_steps && ((lo + (k as f64) * step) - hi).abs() <= step * 1e-6 {
+                            hi
+                        } else {
+                            (lo + (k as f64) * step).clamp(lo, hi)
+                        };
+                        action.1 = format!("slide:{id}={val}");
+                    }
+                } else if matches!(node.widget.as_str(), "input" | "textarea") {
+                    let value = match draw % 5 {
+                        0 => String::new(),
+                        1 => "Привет 世界".into(),
+                        2 => "x".repeat(1024),
+                        3 => " ".into(),
+                        _ => format!("test_{draw}"),
+                    };
+                    action.1 = format!("input:{id}={value}");
+                }
+                seq.push(action);
             }
         }
         seq
@@ -1062,9 +1472,12 @@ fn run_ui_simulation_inner(
                     });
                     continue;
                 }
+                let prev = state.get(&state_key).cloned().unwrap_or_else(|| "false".to_string());
+                let next_bool = prev != "true";
+                let next = if next_bool { "true" } else { "false" }.to_string();
                 let h = prop_of(node, "on_change").map(|s| s.to_string());
                 if let Some(ref hname) = h {
-                    if let Err(err) = exec_env.run_handler(hname) {
+                    if let Err(err) = exec_env.run_handler_with_arg(hname, Some(EvalVal::Bool(next_bool))) {
                         failed += 1;
                         results.push(UiActionResult {
                             action: "toggle".to_string(),
@@ -1079,8 +1492,6 @@ fn run_ui_simulation_inner(
                         continue;
                     }
                 }
-                let prev = state.get(&state_key).cloned().unwrap_or_else(|| "false".to_string());
-                let next = if prev == "true" { "false" } else { "true" }.to_string();
                 state.insert(state_key.clone(), next.clone());
                 passed += 1;
                 results.push(UiActionResult {
@@ -1190,7 +1601,7 @@ fn run_ui_simulation_inner(
                 }
                 let h = prop_of(node, "on_change").map(|s| s.to_string());
                 if let Some(ref hname) = h {
-                    if let Err(err) = exec_env.run_handler(hname) {
+                    if let Err(err) = exec_env.run_handler_with_arg(hname, Some(EvalVal::Float(target_v))) {
                         failed += 1;
                         results.push(UiActionResult {
                             action: "slide".to_string(),
@@ -1248,11 +1659,12 @@ fn run_ui_simulation_inner(
                     });
                     continue;
                 }
+                let text = arg_val.unwrap_or("test_value").to_string();
                 let h = prop_of(node, "on_change")
                     .or_else(|| prop_of(node, "on_submit"))
                     .map(|s| s.to_string());
                 if let Some(ref hname) = h {
-                    if let Err(err) = exec_env.run_handler(hname) {
+                    if let Err(err) = exec_env.run_handler_with_arg(hname, Some(EvalVal::Str(text.clone()))) {
                         failed += 1;
                         results.push(UiActionResult {
                             action: "input".to_string(),
@@ -1267,7 +1679,6 @@ fn run_ui_simulation_inner(
                         continue;
                     }
                 }
-                let text = arg_val.unwrap_or("test_value").to_string();
                 state.insert(state_key.clone(), text.clone());
                 passed += 1;
                 results.push(UiActionResult {

@@ -360,7 +360,9 @@ fn add_dir_to_zip(
                 zip.add_directory(&dir_entry, options).map_err(|e| e.to_string())?;
             }
             add_dir_to_zip(zip, &path, base, options)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("synvra") || name_str == MANIFEST_FILENAME {
+        } else if matches!(path.extension().and_then(|s| s.to_str()), Some("synvra" | "syn"))
+            || name_str == MANIFEST_FILENAME
+        {
             zip.start_file(&name_str, options).map_err(|e| e.to_string())?;
             let content = fs::read(&path).map_err(|e| e.to_string())?;
             zip.write_all(&content).map_err(|e| e.to_string())?;
@@ -502,7 +504,7 @@ fn collect_synvra_sources(
     for entry in fs::read_dir(target_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("synvra") {
+        if matches!(path.extension().and_then(|s| s.to_str()), Some("synvra" | "syn")) {
             let file_stem = path.file_stem().unwrap().to_str().unwrap().to_string();
             let qualified = format!("{}/{}", pkg_name, file_stem);
             out.push((qualified, path));
